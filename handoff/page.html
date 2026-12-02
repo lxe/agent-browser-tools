@@ -1,0 +1,1145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#14161c">
+<title>Agent Browser handoff</title>
+<style nonce="NONCE">
+:root {
+  /* Superharness OKLCH hue-268 cool obsidian ladder */
+  --sh-code: oklch(0.168 0.011 268);
+  --sh-rail: oklch(0.184 0.012 268);
+  --sh-canvas: oklch(0.204 0.013 268);
+  --sh-subtle: oklch(0.224 0.014 268);
+  --sh-raised: oklch(0.252 0.016 268);
+  --sh-bubble: oklch(0.278 0.016 268);
+  --sh-hover: oklch(0.302 0.016 268);
+
+  --sh-ink: oklch(0.955 0.007 268);
+  --sh-ink-2: oklch(0.830 0.011 268);
+  --sh-ink-muted: oklch(0.655 0.014 268);
+  --sh-ink-faint: oklch(0.510 0.014 268);
+
+  --sh-porcelain-top: #f7f8fb;
+  --sh-porcelain-bot: #e3e6ee;
+  --sh-porcelain-ink: #12141a;
+
+  --sh-ok: #34c38f;
+  --sh-warn: #fbbf24;
+  --sh-err: #fb7185;
+  --sh-line: oklch(1 0 0 / 0.065);
+
+  /* Squircle-calibrated radii (~1.65x circular radii for continuous superellipses) */
+  --r-sm: 12px;
+  --r-md: 18px;
+  --r-lg: 24px;
+  --r-panel: 30px;
+
+  /* Light-touch skeuomorphic depth physics (matched to SHDesignTokens) */
+  --elev-panel:
+    0 2px 4px rgba(0, 0, 0, 0.34),
+    0 14px 32px -10px rgba(0, 0, 0, 0.56),
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.04);
+  --elev-control:
+    0 1px 2px rgba(0, 0, 0, 0.30),
+    0 3px 7px -2px rgba(0, 0, 0, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.085),
+    inset 0 0 0 0.5px rgba(255, 255, 255, 0.045);
+  --elev-pressed:
+    inset 0 2px 4px rgba(0, 0, 0, 0.46),
+    inset 0 0.5px 1px rgba(0, 0, 0, 0.34),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.055);
+  --elev-well:
+    inset 0 2px 5px rgba(0, 0, 0, 0.44),
+    inset 0 1px 1.5px rgba(0, 0, 0, 0.30),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.045);
+  --elev-porcelain:
+    0 1px 2px rgba(0, 0, 0, 0.38),
+    0 6px 16px -4px rgba(0, 0, 0, 0.46),
+    inset 0 1px 0 rgba(255, 255, 255, 0.92),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.08);
+  --elev-porcelain-pressed:
+    inset 0 2px 4px rgba(0, 0, 0, 0.24),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.5);
+
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter Variable", "Inter", system-ui, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  color-scheme: dark;
+  background: var(--sh-canvas);
+  color: var(--sh-ink);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+  corner-shape: squircle;
+  -webkit-tap-highlight-color: transparent;
+}
+.round, .switch, .switch::after, .state-disc, .live-dot, .spin, .ripple {
+  corner-shape: round;
+}
+::selection { background: rgba(238, 240, 245, 0.22); color: #fff; }
+html, body { margin: 0; padding: 0; min-height: 100dvh; background: var(--sh-canvas); color: var(--sh-ink); }
+body {
+  background:
+    radial-gradient(640px 300px at 50% -120px, rgba(238, 240, 245, 0.055), transparent 72%),
+    var(--sh-canvas);
+}
+[hidden] { display: none !important; }
+
+/* Credential & completion shell (bottom-anchored for thumb reach) */
+.sheet {
+  max-width: 430px;
+  min-height: 100dvh;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  padding: max(22px, calc(env(safe-area-inset-top) + 12px)) 16px max(24px, calc(env(safe-area-inset-bottom) + 14px));
+}
+#cred {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+/* Quiet floating header bar above the single raised panel */
+.origin-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 6px 18px;
+}
+.origin-site {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+.lock-disc {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--sh-bubble), var(--sh-raised));
+  box-shadow: var(--elev-control);
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+.lock-disc svg { width: 15px; height: 15px; color: var(--sh-ok); }
+.origin-host {
+  font-size: 18px;
+  font-weight: 620;
+  letter-spacing: -0.02em;
+  color: var(--sh-ink);
+  overflow-wrap: anywhere;
+  line-height: 1.2;
+}
+.timer {
+  padding: 6px 11px;
+  border-radius: 999px;
+  background: var(--sh-rail);
+  box-shadow: var(--elev-well);
+  font-size: 12.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  color: var(--sh-ink-muted);
+  flex-shrink: 0;
+}
+.timer.warn { color: var(--sh-warn); }
+
+/* Single tactile squircle panel (composer aesthetic) */
+.panel {
+  border-radius: var(--r-panel);
+  padding: 20px 18px 18px;
+  background: linear-gradient(180deg, var(--sh-raised), oklch(0.236 0.015 268));
+  box-shadow: var(--elev-panel);
+}
+
+.notice {
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--sh-err);
+  margin: 0 0 16px;
+  padding: 10px 13px;
+  border-radius: var(--r-sm);
+  background: rgba(251, 113, 133, 0.10);
+  box-shadow: inset 0 1px 0 rgba(251, 113, 133, 0.16);
+}
+
+/* Recessed tactile input wells (concentric inside panel) */
+.field { margin-bottom: 16px; }
+.field:last-child { margin-bottom: 0; }
+label.field-label {
+  display: block;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--sh-ink-muted);
+  margin: 0 0 7px 4px;
+}
+.input-wrap { position: relative; display: flex; align-items: center; }
+input.inp {
+  width: 100%;
+  min-height: 50px;
+  padding: 13px 16px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: var(--sh-code);
+  box-shadow: var(--elev-well);
+  color: var(--sh-ink);
+  caret-color: var(--sh-ink);
+  font: inherit;
+  font-size: 16px;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: box-shadow 150ms var(--ease), background-color 150ms var(--ease);
+}
+input.inp::placeholder { color: var(--sh-ink-faint); }
+input.inp.has-eye { padding-right: 52px; }
+input.inp:focus {
+  outline: none;
+  background: oklch(0.156 0.011 268);
+  box-shadow: var(--elev-well), 0 0 0 2px rgba(238, 240, 245, 0.24);
+}
+input.inp:-webkit-autofill,
+input.inp:-webkit-autofill:hover,
+input.inp:-webkit-autofill:focus {
+  -webkit-box-shadow: var(--elev-well), 0 0 0 1000px #101218 inset !important;
+  -webkit-text-fill-color: #eef0f5 !important;
+  caret-color: #eef0f5;
+  transition: background-color 5000s ease-in-out 0s;
+}
+.eye {
+  position: absolute;
+  right: 7px;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sh-ink-muted);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+.eye:hover { color: var(--sh-ink); }
+.eye:active { background: var(--sh-raised); box-shadow: var(--elev-pressed); }
+.eye:focus-visible { outline: none; box-shadow: 0 0 0 2px rgba(238, 240, 245, 0.25); }
+.eye svg { width: 18px; height: 18px; }
+
+/* Vault toggles */
+.vault {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: 1px solid var(--sh-line);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px;
+  font-size: 14.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.toggle-row span { color: var(--sh-ink-2); }
+.toggle-row small { color: var(--sh-ink-muted); font-size: 13px; font-weight: 450; margin-left: 5px; }
+.switch {
+  position: relative;
+  width: 48px;
+  height: 28px;
+  flex-shrink: 0;
+  appearance: none;
+  -webkit-appearance: none;
+  background: var(--sh-code);
+  box-shadow: var(--elev-well);
+  border: 0;
+  border-radius: 999px;
+  cursor: pointer;
+  margin: 0;
+  transition: background 180ms var(--ease), box-shadow 180ms var(--ease);
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  background: linear-gradient(180deg, #fafbfe, #dfe3ec);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  transition: transform 180ms var(--ease);
+}
+.switch:checked {
+  background: var(--sh-ok);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.22);
+}
+.switch:checked::after { transform: translateX(20px); }
+.switch:focus-visible { outline: none; box-shadow: var(--elev-well), 0 0 0 2px rgba(238, 240, 245, 0.25); }
+
+/* Tactile Porcelain primary button (Superharness signature) */
+.primary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 50px;
+  margin-top: 20px;
+  padding: 12px 18px;
+  border: 0;
+  border-radius: var(--r-md);
+  background: linear-gradient(180deg, var(--sh-porcelain-top), var(--sh-porcelain-bot));
+  color: var(--sh-porcelain-ink);
+  box-shadow: var(--elev-porcelain);
+  font: inherit;
+  font-size: 16px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: transform 120ms var(--ease), box-shadow 120ms var(--ease), filter 120ms ease;
+}
+.primary:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.99);
+  box-shadow: var(--elev-porcelain-pressed);
+  filter: brightness(0.95);
+}
+.primary:disabled { opacity: 0.5; cursor: default; }
+.primary:focus-visible { outline: none; box-shadow: var(--elev-porcelain), 0 0 0 2px rgba(238, 240, 245, 0.4); }
+
+.cancel-row {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  margin-top: 14px;
+  gap: 8px;
+}
+.link-btn {
+  min-height: 40px;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--sh-ink-muted);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 520;
+  cursor: pointer;
+  transition: color 140ms ease;
+}
+.link-btn:hover { color: var(--sh-ink); }
+.footnote {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--sh-ink-faint);
+}
+
+.spin {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  opacity: 0.7;
+  animation: spin 0.7s linear infinite;
+}
+.spin.lg { width: 24px; height: 24px; margin-bottom: 14px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* =====================================================================
+   Full-screen Live Browser Proxy (#verify) — Edge-to-edge + floating squircle dock
+   ===================================================================== */
+body.mode-verify { overflow: hidden; height: 100dvh; background: #0a0b0e; }
+#verify {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: #0a0b0e;
+}
+#stage {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  padding-top: env(safe-area-inset-top);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  background: #0a0b0e;
+}
+#view {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.ripple {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 50%;
+  border: 2px solid var(--sh-porcelain-top);
+  background: rgba(241, 242, 245, 0.24);
+  pointer-events: none;
+  animation: ripple 0.36s var(--ease) forwards;
+}
+@keyframes ripple {
+  from { transform: scale(0.45); opacity: 0.95; }
+  to { transform: scale(1.65); opacity: 0; }
+}
+
+/* Floating bottom chrome stack */
+.dock-wrap {
+  padding: 6px 12px max(12px, env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(10, 11, 14, 0.94) 60%, rgba(10, 11, 14, 0));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* Collapsible tactile keyboard pill */
+.kbd-tray {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px;
+  border-radius: var(--r-lg);
+  background: linear-gradient(180deg, var(--sh-raised), oklch(0.232 0.015 268));
+  box-shadow: var(--elev-panel);
+}
+.kbd-tray input {
+  flex: 1;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 13px;
+  border-radius: 15px;
+  font-size: 15px;
+}
+.kbtn {
+  min-width: 40px;
+  height: 40px;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 14px;
+  background: linear-gradient(180deg, var(--sh-bubble), var(--sh-raised));
+  box-shadow: var(--elev-control);
+  color: var(--sh-ink-2);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 580;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: transform 100ms ease, box-shadow 100ms ease;
+}
+.kbtn:active {
+  transform: translateY(0.5px);
+  background: var(--sh-subtle);
+  box-shadow: var(--elev-pressed);
+}
+.kbtn svg { width: 16px; height: 16px; }
+
+/* Tactile floating squircle composer dock (Superharness iOS signature) */
+.dock {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 8px 7px 14px;
+  border-radius: 26px;
+  background: linear-gradient(180deg, rgba(36, 40, 48, 0.94), rgba(28, 31, 38, 0.96));
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: var(--elev-panel);
+}
+.dock-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+.live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--sh-ink-faint);
+  flex-shrink: 0;
+  transition: background-color 200ms ease, box-shadow 200ms ease;
+}
+.live-dot.on {
+  background: var(--sh-ok);
+  box-shadow: 0 0 0 3px rgba(52, 195, 143, 0.18);
+}
+.dock-host {
+  font-size: 13.5px;
+  font-weight: 540;
+  color: var(--sh-ink-2);
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.icon-btn {
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--sh-hover), var(--sh-bubble));
+  box-shadow: var(--elev-control);
+  color: var(--sh-ink-2);
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: transform 110ms var(--ease), box-shadow 110ms ease, background 110ms ease, color 110ms ease;
+}
+.icon-btn:active,
+.icon-btn[aria-pressed="true"] {
+  background: var(--sh-code);
+  box-shadow: var(--elev-pressed);
+  color: var(--sh-ink);
+}
+.icon-btn svg { width: 17px; height: 17px; }
+.done-btn {
+  height: 40px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: linear-gradient(180deg, var(--sh-porcelain-top), var(--sh-porcelain-bot));
+  color: var(--sh-porcelain-ink);
+  box-shadow: var(--elev-porcelain);
+  font: inherit;
+  font-size: 14.5px;
+  font-weight: 640;
+  letter-spacing: -0.01em;
+  cursor: pointer;
+  transition: transform 110ms var(--ease), box-shadow 110ms ease;
+}
+.done-btn:active:not(:disabled) {
+  transform: translateY(0.5px) scale(0.97);
+  box-shadow: var(--elev-porcelain-pressed);
+}
+.done-btn:disabled { opacity: 0.5; }
+
+/* Sculptural quiet completion / loading state */
+.center-state {
+  min-height: calc(100dvh - 108px);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px 12px;
+}
+.state-disc {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  margin-bottom: 20px;
+  background: linear-gradient(180deg, var(--sh-bubble), var(--sh-raised));
+  box-shadow: var(--elev-panel);
+  color: var(--sh-ink-muted);
+}
+.state-disc.ok { color: var(--sh-ok); }
+.state-disc.warn { color: var(--sh-warn); }
+.state-disc.err { color: var(--sh-err); }
+.state-disc svg { width: 26px; height: 26px; }
+.state-title {
+  font-size: 23px;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  color: var(--sh-ink);
+  margin: 0 0 8px;
+}
+.state-sub {
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--sh-ink-muted);
+  margin: 0;
+  max-width: 28ch;
+}
+.state-meta {
+  font-size: 13px;
+  color: var(--sh-ink-faint);
+  margin: 14px 0 0;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--sh-rail);
+  box-shadow: var(--elev-well);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .spin, .ripple { animation: none !important; }
+  * { transition: none !important; }
+}
+</style>
+</head>
+<body>
+
+<main id="shell" class="sheet">
+  <div id="loading" class="center-state" role="status" aria-live="polite">
+    <div class="spin lg" aria-hidden="true"></div>
+    <p class="state-sub">Connecting…</p>
+  </div>
+
+  <!-- Credential Entry (Obsidian + Porcelain tactile panel) -->
+  <section id="cred" hidden aria-label="Sign-in">
+    <header class="origin-bar">
+      <div class="origin-site">
+        <span class="lock-disc round" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/>
+          </svg>
+        </span>
+        <span id="host" class="origin-host"></span>
+      </div>
+      <span id="timer" class="timer round" hidden aria-label="Time remaining"></span>
+    </header>
+
+    <div class="panel">
+      <p id="notice" class="notice" role="alert" hidden></p>
+
+      <form id="cred-form" autocomplete="on" novalidate>
+        <div id="fields"></div>
+
+        <div id="vault-box" class="vault" hidden>
+          <label class="toggle-row">
+            <span>Save to vault<small id="vault-name"></small></span>
+            <input type="checkbox" id="save" class="switch">
+          </label>
+          <label class="toggle-row" id="replace-row" hidden>
+            <span>Replace existing entry</span>
+            <input type="checkbox" id="replace" class="switch">
+          </label>
+        </div>
+
+        <button type="submit" id="fill" class="primary">
+          <span id="fill-spin" class="spin" hidden aria-hidden="true"></span>
+          <span id="fill-label">Fill</span>
+        </button>
+      </form>
+    </div>
+
+    <div class="cancel-row">
+      <button type="button" id="cred-cancel" class="link-btn">Cancel</button>
+      <p class="footnote">Enters directly in your browser. Not submitted.</p>
+    </div>
+  </section>
+
+  <!-- Cleared Completion Screen -->
+  <section id="complete" class="center-state" hidden aria-live="polite">
+    <div id="c-icon" class="state-disc ok" aria-hidden="true"></div>
+    <h1 id="c-title" class="state-title">Done</h1>
+    <p id="c-msg" class="state-sub">Return to your previous app. You can close this tab.</p>
+    <p id="c-meta" class="state-meta round" hidden></p>
+  </section>
+</main>
+
+<!-- Full-screen Live Browser Proxy -->
+<section id="verify" hidden aria-label="Remote browser">
+  <div id="stage">
+    <canvas id="view" width="320" height="180" tabindex="0" role="application"
+      aria-roledescription="remote browser view"
+      aria-label="Live browser view. Tap or drag to interact."></canvas>
+  </div>
+
+  <div class="dock-wrap">
+    <div id="kbd-tray" class="kbd-tray" hidden>
+      <input id="kbd" class="inp" type="text" placeholder="Type into page…"
+        autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"
+        enterkeyhint="send" aria-label="Type into focused element">
+      <button type="button" class="kbtn" data-key="Backspace" aria-label="Backspace">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/><line x1="18" y1="9" x2="12" y2="15"/><line x1="12" y1="9" x2="18" y2="15"/></svg>
+      </button>
+      <button type="button" class="kbtn" data-key="Tab" aria-label="Tab">Tab</button>
+      <button type="button" class="kbtn" data-key="Enter" aria-label="Enter">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/></svg>
+      </button>
+    </div>
+
+    <div class="dock">
+      <div class="dock-meta">
+        <span id="live-dot" class="live-dot" aria-hidden="true"></span>
+        <span id="v-host" class="dock-host"></span>
+      </div>
+      <div class="dock-actions">
+        <button id="crop-btn" type="button" class="icon-btn round" hidden aria-pressed="false" aria-label="Toggle full page">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+        </button>
+        <button id="kbd-btn" type="button" class="icon-btn round" aria-pressed="false" aria-label="Toggle keyboard">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="5" width="20" height="14" rx="2"/><line x1="6" y1="9" x2="6" y2="9.01"/><line x1="10" y1="9" x2="10" y2="9.01"/><line x1="14" y1="9" x2="14" y2="9.01"/><line x1="18" y1="9" x2="18" y2="9.01"/><line x1="7" y1="15" x2="17" y2="15"/></svg>
+        </button>
+        <button id="v-cancel" type="button" class="icon-btn round" aria-label="Cancel">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+        </button>
+        <button id="done" type="button" class="done-btn round">Done</button>
+      </div>
+    </div>
+  </div>
+</section>
+
+<script nonce="NONCE">
+'use strict';
+const token = location.hash.slice(1);
+history.replaceState(null, '', location.pathname);
+const rid = location.pathname.split('/').pop();
+const $ = id => document.getElementById(id);
+
+const EYE_OPEN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"/><circle cx="12" cy="12" r="3"/></svg>';
+const EYE_OFF = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>';
+const I_OK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>';
+const I_X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+const I_WARN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>';
+
+const OUTCOMES = {
+  filled: ['Filled', 'Return to your previous app. You can close this tab.', 'ok', I_OK],
+  done: ['Done', 'Return to your previous app. You can close this tab.', 'ok', I_OK],
+  cancelled: ['Cancelled', 'Nothing was changed. Return to your previous app.', '', I_X],
+  expired: ['Link expired', 'Request a fresh link from your assistant.', 'warn', I_WARN],
+  locked: ['Link locked', 'Request a fresh link from your assistant.', 'err', I_WARN],
+  origin_changed: ['Site changed', 'Browser navigated away, so nothing was filled.', 'warn', I_WARN],
+  navigated: ['Page navigated', 'Stopped filling because the page navigated.', 'warn', I_WARN],
+  field_error: ['Field unavailable', 'Ask your assistant to retry.', 'err', I_WARN],
+  failed: ['Could not complete', 'Ask your assistant to retry.', 'err', I_WARN],
+  session_relaunched: ['Session restarted', 'Nothing was filled. Ask your assistant to retry.', 'warn', I_WARN],
+};
+
+let ws = null;
+let timerHandle = null;
+let clearMedia = null;
+
+function hostOf(origin) {
+  try { return new URL(origin).host; } catch (e) { return origin || 'Browser'; }
+}
+
+function showNotice(text) {
+  const el = $('notice');
+  if (!text) { el.hidden = true; el.textContent = ''; return; }
+  el.textContent = text;
+  el.hidden = false;
+}
+
+function startTimer(seconds) {
+  if (!Number.isFinite(seconds) || seconds <= 0) return;
+  const end = Date.now() + seconds * 1000;
+  const el = $('timer');
+  el.hidden = false;
+  const tick = () => {
+    const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    el.textContent = Math.floor(left / 60) + ':' + String(left % 60).padStart(2, '0');
+    el.classList.toggle('warn', left <= 60);
+    if (left === 0) ended('expired');
+  };
+  tick();
+  timerHandle = setInterval(tick, 1000);
+}
+
+async function api(action, payload) {
+  const r = await fetch('/api/h/' + rid + '/' + action, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token },
+    body: JSON.stringify(payload || {}),
+    cache: 'no-store',
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+  });
+  let v = {};
+  try { v = await r.json(); } catch (e) {}
+  if (!r.ok && !v.status) {
+    throw Error(v.error === 'invalid_link' ? 'Link invalid or already used.' : (v.error || 'Request failed'));
+  }
+  return v;
+}
+
+function ended(status, metaText) {
+  if (timerHandle) { clearInterval(timerHandle); timerHandle = null; }
+  if (ws) { try { ws.close(1000); } catch (e) {} ws = null; }
+  if (clearMedia) { try { clearMedia(); } catch (e) {} clearMedia = null; }
+  document.body.classList.remove('mode-verify');
+  for (const inp of document.querySelectorAll('input')) {
+    if (inp.type === 'checkbox') inp.checked = false;
+    else inp.value = '';
+  }
+  $('fields').replaceChildren();
+  $('host').textContent = '';
+  $('v-host').textContent = '';
+  $('loading').hidden = true;
+  $('cred').hidden = true;
+  $('verify').hidden = true;
+  $('shell').hidden = false;
+
+  const [title, msg, tone, icon] = OUTCOMES[status] || ['Closed', 'Return to your previous app.', '', I_WARN];
+  $('c-icon').className = 'state-disc' + (tone ? ' ' + tone : '');
+  $('c-icon').innerHTML = icon;
+  $('c-title').textContent = title;
+  $('c-msg').textContent = msg;
+  const m = $('c-meta');
+  if (metaText) { m.textContent = metaText; m.hidden = false; }
+  else { m.hidden = true; m.textContent = ''; }
+  $('complete').hidden = false;
+  document.title = title;
+  window.scrollTo(0, 0);
+}
+
+// ---------- Credential Entry
+function buildCredential(info) {
+  $('loading').hidden = true;
+  $('cred').hidden = false;
+  $('host').textContent = hostOf(info.origin);
+  startTimer(info.expiresIn);
+
+  const box = $('fields');
+  for (const f of info.fields) {
+    const wrap = document.createElement('div');
+    wrap.className = 'field';
+    const label = document.createElement('label');
+    label.className = 'field-label';
+    label.htmlFor = 'v-' + f.id;
+    label.textContent = f.label;
+
+    const iw = document.createElement('div');
+    iw.className = 'input-wrap';
+    const input = document.createElement('input');
+    input.className = 'inp';
+    input.id = 'v-' + f.id;
+    input.name = f.kind === 'username' ? 'username' : (f.kind === 'password' ? 'password' : f.id);
+    input.required = true;
+    input.maxLength = 4096;
+    input.autocapitalize = 'none';
+    input.spellcheck = false;
+    input.setAttribute('autocorrect', 'off');
+    const secret = f.kind === 'password' || f.kind === 'secret';
+    input.type = secret ? 'password' : (f.kind === 'email' ? 'email' : 'text');
+    input.autocomplete = f.kind === 'otp' ? 'one-time-code'
+      : (f.kind === 'password' ? 'current-password'
+      : (f.kind === 'username' || f.kind === 'email' ? 'username' : 'off'));
+    iw.append(input);
+
+    if (secret) {
+      input.classList.add('has-eye');
+      const eye = document.createElement('button');
+      eye.type = 'button';
+      eye.className = 'eye round';
+      eye.innerHTML = EYE_OPEN;
+      eye.setAttribute('aria-pressed', 'false');
+      eye.setAttribute('aria-label', 'Show ' + f.label);
+      eye.onclick = () => {
+        const on = input.type === 'password';
+        input.type = on ? 'text' : 'password';
+        eye.innerHTML = on ? EYE_OFF : EYE_OPEN;
+        eye.setAttribute('aria-pressed', String(on));
+        eye.setAttribute('aria-label', (on ? 'Hide ' : 'Show ') + f.label);
+      };
+      iw.append(eye);
+    }
+    wrap.append(label, iw);
+    box.append(wrap);
+  }
+
+  if (info.vault) {
+    $('vault-box').hidden = false;
+    $('vault-name').textContent = 'as ' + info.vaultName;
+    $('save').addEventListener('change', () => {
+      $('replace-row').hidden = !$('save').checked;
+      if (!$('save').checked) $('replace').checked = false;
+    });
+  }
+
+  $('cred-form').addEventListener('submit', async e => {
+    e.preventDefault();
+    showNotice('');
+    const values = {};
+    for (const f of info.fields) {
+      const el = $('v-' + f.id);
+      const v = el.value;
+      if (!v) { showNotice('Enter ' + f.label + '.'); el.focus(); return; }
+      if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/.test(v)) {
+        showNotice(f.label + ' cannot include line breaks.');
+        el.focus();
+        return;
+      }
+      values[f.id] = v;
+    }
+    $('fill').disabled = true;
+    $('cred-cancel').disabled = true;
+    $('fill-spin').hidden = false;
+    $('fill-label').textContent = 'Filling…';
+    try {
+      const r = await api('submit', { values, save: $('save').checked, replace: $('replace').checked });
+      let meta = '';
+      if (r.status === 'filled' && r.vault === 'saved') meta = 'Saved to vault as ' + (r.name || info.vaultName);
+      else if (r.status === 'filled' && r.vault) meta = 'Vault skipped (' + r.vault + ')';
+      ended(r.status, meta);
+    } catch (err) {
+      showNotice(err.message);
+      $('fill').disabled = false;
+      $('cred-cancel').disabled = false;
+      $('fill-spin').hidden = true;
+      $('fill-label').textContent = 'Fill';
+    } finally {
+      for (const k in values) values[k] = '';
+    }
+  });
+
+  $('cred-cancel').onclick = async () => {
+    $('cred-cancel').disabled = true;
+    try { const r = await api('cancel'); ended(r.status); }
+    catch (err) { showNotice(err.message); $('cred-cancel').disabled = false; }
+  };
+
+  $('v-' + info.fields[0].id).focus();
+}
+
+// ---------- Full-Screen Live Browser Proxy
+function buildVerify(info) {
+  $('shell').hidden = true;
+  $('verify').hidden = false;
+  document.body.classList.add('mode-verify');
+  $('v-host').textContent = hostOf(info.origin);
+
+  const stage = $('stage');
+  const canvas = $('view');
+  const ctx = canvas.getContext('2d');
+  const region = info.region;
+  const isFullRegion = !region || (region.width >= 50000 && region.height >= 50000);
+  let expanded = isFullRegion;
+  if (!isFullRegion) $('crop-btn').hidden = false;
+
+  let frame = null, meta = null, src = null, down = false, pendingMove = null, decoding = false, queued = null;
+
+  clearMedia = () => {
+    queued = null;
+    if (frame && frame.close) frame.close();
+    frame = null; meta = null; src = null;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    canvas.width = 1; canvas.height = 1;
+  };
+
+  function srcRect() {
+    if (!frame || !meta) return null;
+    const W = frame.width, H = frame.height;
+    if (expanded) return { x: 0, y: 0, w: W, h: H };
+    const dw = meta.deviceWidth || W, dh = meta.deviceHeight || H;
+    const ps = meta.pageScaleFactor > 0 ? meta.pageScaleFactor : 1;
+    const kx = W / dw * ps, ky = H / dh * ps;
+    let x = Math.max(0, Math.floor(region.x * kx));
+    let y = Math.max(0, Math.floor(region.y * ky));
+    let w = Math.ceil(region.width * kx), h = Math.ceil(region.height * ky);
+    x = Math.min(x, W - 1); y = Math.min(y, H - 1);
+    w = Math.max(1, Math.min(w, W - x)); h = Math.max(1, Math.min(h, H - y));
+    return { x, y, w, h };
+  }
+
+  function draw() {
+    src = srcRect();
+    if (!src) return;
+    if (canvas.width !== src.w || canvas.height !== src.h) {
+      canvas.width = src.w; canvas.height = src.h;
+    }
+    ctx.drawImage(frame, src.x, src.y, src.w, src.h, 0, 0, src.w, src.h);
+  }
+
+  function toPage(clientX, clientY) {
+    if (!src || !meta || !frame) return null;
+    const r = canvas.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return null;
+    const ix = src.x + (clientX - r.left) / r.width * src.w;
+    const iy = src.y + (clientY - r.top) / r.height * src.h;
+    const dw = meta.deviceWidth || frame.width, dh = meta.deviceHeight || frame.height;
+    const ps = meta.pageScaleFactor > 0 ? meta.pageScaleFactor : 1;
+    return { x: Math.round(ix * (dw / frame.width) / ps), y: Math.round(iy * (dh / frame.height) / ps) };
+  }
+  window.__handoffMap = toPage;
+
+  function showRipple(clientX, clientY) {
+    const sr = stage.getBoundingClientRect();
+    const dot = document.createElement('span');
+    dot.className = 'ripple';
+    dot.style.left = (clientX - sr.left) + 'px';
+    dot.style.top = (clientY - sr.top) + 'px';
+    stage.append(dot);
+    setTimeout(() => dot.remove(), 380);
+  }
+
+  function send(o) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(o)); }
+
+  async function decode(m) {
+    const bin = atob(m.data), bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: 'image/jpeg' });
+    if (window.createImageBitmap) return createImageBitmap(blob);
+    return new Promise((ok, bad) => {
+      const u = URL.createObjectURL(blob), img = new Image();
+      img.onload = () => { URL.revokeObjectURL(u); ok(img); };
+      img.onerror = () => { URL.revokeObjectURL(u); bad(Error('decode')); };
+      img.src = u;
+    });
+  }
+
+  async function onFrame(m) {
+    if (decoding) { queued = m; return; }
+    decoding = true;
+    try {
+      const img = await decode(m);
+      if (!$('complete').hidden) { if (img.close) img.close(); return; }
+      if (frame && frame.close) frame.close();
+      frame = img; meta = m.metadata || {};
+      draw();
+      $('live-dot').classList.add('on');
+    } catch (e) {} finally {
+      decoding = false;
+      send({ type: 'ack', seq: m.seq });
+      if (queued && $('complete').hidden) { const q = queued; queued = null; onFrame(q); }
+    }
+  }
+
+  function connect() {
+    ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/h/' + rid + '/ws', ['handoff.v1', 'tok.' + token]);
+    ws.onmessage = e => {
+      let m; try { m = JSON.parse(e.data); } catch (x) { return; }
+      if (m.type === 'frame') onFrame(m);
+      else if (m.type === 'ended') ended(m.status);
+    };
+    ws.onclose = e => {
+      $('live-dot').classList.remove('on');
+      if (e.code === 4000 || !$('complete').hidden) return;
+      setTimeout(() => { if ($('complete').hidden) connect(); }, 1200);
+    };
+  }
+
+  function mouse(type, e, extra) {
+    const p = toPage(e.clientX, e.clientY);
+    if (!p) return;
+    send(Object.assign({ type: 'input_mouse', eventType: type, x: p.x, y: p.y }, extra || {}));
+  }
+
+  canvas.addEventListener('pointerdown', e => {
+    e.preventDefault();
+    canvas.focus({ preventScroll: true });
+    try { canvas.setPointerCapture(e.pointerId); } catch (x) {}
+    showRipple(e.clientX, e.clientY);
+    down = true;
+    const b = e.button === 2 ? 'right' : 'left';
+    mouse('mouseMoved', e, { buttons: 0 });
+    mouse('mousePressed', e, { button: b, buttons: b === 'right' ? 2 : 1, clickCount: 1 });
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!down && e.pointerType !== 'mouse') return;
+    e.preventDefault();
+    const first = !pendingMove;
+    pendingMove = e;
+    if (first) requestAnimationFrame(() => {
+      const m = pendingMove; pendingMove = null;
+      if (m) mouse('mouseMoved', m, { buttons: down ? 1 : 0, button: down ? 'left' : 'none' });
+    });
+  });
+  const release = e => {
+    if (!down) return;
+    e.preventDefault();
+    down = false; pendingMove = null;
+    mouse('mouseReleased', e, { button: e.button === 2 ? 'right' : 'left', buttons: 0, clickCount: 1 });
+  };
+  canvas.addEventListener('pointerup', release);
+  canvas.addEventListener('pointercancel', release);
+  canvas.addEventListener('contextmenu', e => e.preventDefault());
+  canvas.addEventListener('wheel', e => { e.preventDefault(); mouse('mouseWheel', e, { deltaX: e.deltaX, deltaY: e.deltaY }); }, { passive: false });
+
+  const SPECIAL = { Backspace: 8, Tab: 9, Enter: 13, Escape: 27, ArrowLeft: 37, ArrowUp: 38, ArrowRight: 39, ArrowDown: 40, Delete: 46 };
+  function key(k) {
+    send({ type: 'input_keyboard', eventType: 'keyDown', key: k, code: k });
+    send({ type: 'input_keyboard', eventType: 'keyUp', key: k, code: k });
+  }
+  canvas.addEventListener('keydown', e => {
+    if (e.key in SPECIAL) { e.preventDefault(); key(e.key); }
+    else if (e.key.length === 1 && !e.ctrlKey && !e.metaKey) { e.preventDefault(); send({ type: 'input_insert_text', text: e.key }); }
+  });
+
+  const kbd = $('kbd'), tray = $('kbd-tray'), kbdBtn = $('kbd-btn');
+  kbdBtn.onclick = () => {
+    const open = tray.hidden;
+    tray.hidden = !open;
+    kbdBtn.setAttribute('aria-pressed', String(open));
+    if (open) kbd.focus();
+  };
+  let composing = false;
+  kbd.addEventListener('compositionstart', () => { composing = true; });
+  kbd.addEventListener('compositionend', () => { composing = false; flush(); });
+  function flush() {
+    if (composing || !kbd.value) return;
+    const t = kbd.value; kbd.value = '';
+    for (let i = 0; i < t.length; i += 200) send({ type: 'input_insert_text', text: t.slice(i, i + 200) });
+  }
+  kbd.addEventListener('input', flush);
+  kbd.addEventListener('keydown', e => {
+    if (e.key in SPECIAL && !kbd.value) { e.preventDefault(); key(e.key); }
+    else if (e.key === 'Enter') { e.preventDefault(); flush(); key('Enter'); }
+  });
+  for (const b of document.querySelectorAll('[data-key]')) b.onclick = () => key(b.dataset.key);
+
+  $('crop-btn').onclick = () => {
+    expanded = !expanded;
+    $('crop-btn').setAttribute('aria-pressed', String(expanded));
+    draw();
+  };
+  $('done').onclick = async () => {
+    $('done').disabled = true;
+    try { const r = await api('done'); ended(r.status); }
+    catch (err) { $('done').disabled = false; }
+  };
+  $('v-cancel').onclick = async () => {
+    $('v-cancel').disabled = true;
+    try { const r = await api('cancel'); ended(r.status); }
+    catch (err) { $('v-cancel').disabled = false; }
+  };
+
+  connect();
+}
+
+(async () => {
+  if (!token || !/^[A-Za-z0-9_-]{16}$/.test(rid)) {
+    ended('failed', 'Open the link provided by your assistant.');
+    return;
+  }
+  try {
+    const info = await api('info');
+    if (info.status !== 'pending') { ended(info.status); return; }
+    if (info.kind === 'credential') buildCredential(info);
+    else buildVerify(info);
+  } catch (err) {
+    ended('failed', err.message);
+  }
+})();
+</script>
+</body>
+</html>

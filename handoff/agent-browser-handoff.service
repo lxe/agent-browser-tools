@@ -1,0 +1,27 @@
+[Unit]
+Description=Tailnet human handoff relay for Agent Browser
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 @HOME@/.local/share/agent-browser-handoff/server.py --port 4850 --idle-timeout 30
+Restart=on-failure
+RestartSec=3
+UMask=0077
+RuntimeDirectory=agent-browser-handoff
+RuntimeDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+# Vault writes (optional "save to vault"), agent-browser's own state, and the
+# agent-browser daemon sockets under $XDG_RUNTIME_DIR/agent-browser.
+ReadWritePaths=@HOME@/.agent-browser %t/agent-browser-handoff -%t/agent-browser
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+LimitCORE=0
+MemoryMax=256M
+
+[Install]
+WantedBy=default.target

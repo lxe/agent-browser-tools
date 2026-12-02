@@ -1,0 +1,119 @@
+# agent-browser-tools
+
+Standalone persistent-profile wrapper, encrypted credential manager, on-demand Tailscale human-handoff relay, and cross-harness skill built on top of **stock upstream [`agent-browser`](https://github.com/vercel-labs/agent-browser)** — no fork or Rust compilation required.
+
+## Why a standalone wrapper?
+
+Stock upstream `agent-browser` already provides `tab list`, `get cdp-url`, and `focus @ref` (which pierces open Shadow DOM and same-origin iframes via Chromium's AXTree). `agent-browser-tools` pairs those primitives with a direct local Chromium CDP bridge (`handoff/cdp_bridge.py`) so sensitive inputs, encrypted vault decryption, email OTP extraction, and mobile human handoffs happen strictly in memory on localhost without ever touching CLI arguments, stdout, logs, activity streams, or LLM context.
+
+## What's included
+
+1. **Persistent browser profile + explicit on-demand sync (`agent-browser-handoff`):**
+   - Keeps a dedicated persistent Chromium/Chrome/Helium profile (e.g. `~/.agent-browser/profiles/helium-agent`) so cookies, `localStorage`, `IndexedDB`, 2FA trusted-device tokens, and in-memory SSO session cookies survive across agent turns on `--session main`.
+   - Guards against concurrent profile corruption with a `SingletonLock` check and supports `--ephemeral` isolated clones when parallel browsers are needed.
+   - Syncs from a desktop browser profile **only** on explicit `agent-browser-handoff sync-profile [--from helium:Default|chrome:Default] [--dry-run]`, never automatically overwriting fresh agent sessions.
+2. **Direct local CDP secret bridge (`handoff/cdp_bridge.py`):**
+   - **Cohesive `login` ladder (`agent-browser-handoff login`):** Auto-detects login inputs and submit buttons across light DOM, open Shadow DOM (e.g. Salesforce LWC), and same-origin iframes → submits if browser-autofilled → fills from the encrypted AES-256-GCM vault over direct local CDP (`Fetch` navigation hold + origin/editable probe + `Input.insertText` with React/framework fallback) → falls back to a single-use Tailscale phone handoff link with optional **Save to vault**.
+   - **Protected email-OTP bridge (`agent-browser-handoff otp`):** Opens Gmail in a background tab if needed (`Target.createTarget` with `background: true`, preserving `@ref`s on the login tab), extracts a fresh verification code strictly over local CDP, handles `opacity: 0` `one-time-code` inputs (e.g. Clerk `input-otp`) and auto-submit, and falls back to tailnet handoff if no code arrives.
+   - **SPA/redirect-aware navigation (`open`, `click`, `wait`, `status`):** Automatically sets a `430×840` mobile viewport (`--no-mobile` for desktop) and waits for slow redirects or empty-shell Shadow DOM hydration.
+3. **Encrypted local credential manager (`agent-browser-credentials`):**
+   - Loopback-only (`127.0.0.1:4849`) systemd user service for adding sign-ins or importing Chrome/Helium password CSV exports directly into `~/.agent-browser/auth/` (AES-256-GCM).
+   - Password-free metadata lookup (`--find HTTPS_URL`) matching exact origin first, then unambiguous same-site `eTLD+1` subdomains (`www.example.com` ↔ `auth.example.com`).
+4. **On-demand Tailscale human-handoff relay (`agent-browser-handoff verify` & `credential`):**
+   - Sandboxed systemd user service (`ProtectSystem=strict`, `ProtectHome=read-only`, `IPAddressAllow=localhost`) that starts on demand and shuts down automatically after 30s idle.
+   - Authenticated via `Tailscale-User-Login` identity header + single-use 256-bit URL fragment token (tailnet-only via `tailscale serve`, never Funnel).
+   - Full-screen mobile touch/keyboard proxy for CAPTCHAs, bot checks, and interactive 2FA — streams only while active and clears frame/canvas state immediately on **Done**.
+5. **Cross-harness AI agent skill (`skills/agent-browser/SKILL.md`):**
+   - Ready to install across Claude Code, Codex, Cursor, Gemini, Antigravity, and other harnesses via `npx skills`.
+
+## Prerequisites
+
+- **Stock upstream `agent-browser`:** `npm install -g agent-browser@latest`
+- **Python 3.10+** with `aiohttp`, `cryptography`, and `websockets` (for tests/CDP):
+  ```bash
+  pip install aiohttp cryptography websockets
+  ```
+- **Linux `systemd --user`** (for the sandboxed credential manager and on-demand handoff relay services)
+- **Tailscale** (optional, required for phone handoff over your tailnet)
+
+## Quickstart
+
+```bash
+# 1. Install or upgrade stock upstream agent-browser
+npm install -g agent-browser@latest
+
+# 2. Clone and install wrappers + systemd user units
+git clone https://github.com/lxe/agent-browser-tools.git
+cd agent-browser-tools
+bash install.sh
+
+# 3. Expose the on-demand handoff relay on your tailnet (tailnet-only, NEVER Funnel)
+tailscale serve --bg --https=8452 http://127.0.0.1:4850
+
+# 4. Install the agent-browser skill across your agent harnesses
+npx --yes skills add lxe/agent-browser-tools -g -a '*' -s agent-browser -y
+```
+
+### Example `~/.agent-browser/config.json`
+
+Point stock `agent-browser` at your Chromium/Chrome/Helium binary and a dedicated persistent profile directory:
+
+```json
+{
+  "headed": true,
+  "executablePath": "/usr/bin/helium-browser",
+  "profile": "/home/YOU/.agent-browser/profiles/helium-agent"
+}
+```
+
+## Usage
+
+```bash
+# Open a site in the shared persistent session (430x840 mobile viewport by default)
+agent-browser-handoff open https://example.com --new-tab --wait
+
+# Authenticate: autofill -> encrypted vault -> tailnet phone handoff
+agent-browser-handoff login --url https://example.com/login --name example --submit
+
+# Fill an email verification code from an open/background Gmail tab (zero code exposure)
+agent-browser-handoff otp --sender example --submit
+
+# Hand off a CAPTCHA, bot check, or interactive 2FA to your phone
+agent-browser-handoff verify
+
+# Click a button/link and wait across slow redirects or SPA/Shadow DOM hydration
+agent-browser-handoff click @e42
+
+# Check relay health, persistent profile lock state, active sessions, and open tabs
+agent-browser-handoff status
+
+# Manage or CSV-import encrypted credentials locally (prints a private 127.0.0.1 link)
+agent-browser-credentials --manage
+
+# Explicitly sync your desktop browser profile into the persistent agent profile (on demand only)
+agent-browser-handoff sync-profile --dry-run
+```
+
+## Security & boundaries
+
+- **Zero secret exposure:** Passwords and verification codes never appear in stdout, stderr, CLI argv, logs, recordings, or model context. Streaming and recording are disabled during credential entry.
+- **No stealth or CAPTCHA bypass:** This project does not spoof fingerprints or bypass anti-bot checks. Verification gates are handed directly to the human owner over their private tailnet.
+- **Origin pinning:** Vault and phone credential fills verify the active page origin before typing and hold top-level document navigations via CDP `Fetch` while filling.
+
+## Testing
+
+All live and fuzz tests run inside isolated temporary `AGENT_BROWSER_SOCKET_DIR` and profile directories without touching active browser sessions or running desktop browsers:
+
+```bash
+python3 -m unittest discover -s credential-manager -v
+python3 -m unittest discover -s handoff -v
+python3 tests/handoff-live.py
+python3 tests/credential-ui.py
+python3 tests/handoff-fuzz.py --seed 20261202 --iterations 2
+```
+
+Set `AGENT_BROWSER_TEST_CHROME=/path/to/chrome` if you want the live/fuzz tests to use a specific Chromium binary instead of auto-detecting `google-chrome`, `chromium`, or `helium-browser`.
+
+## License
+
+[MIT](LICENSE)
