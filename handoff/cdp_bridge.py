@@ -1,15 +1,14 @@
-"""Direct local CDP bridge for protected credential, vault, and email-OTP fill.
+"""Direct local CDP bridge for protected credential, vault, and stdin fill.
 
 Runs purely against stock upstream `agent-browser` (using `tab list`,
 `get cdp-url`, and `focus @ref`) plus a local Chromium CDP WebSocket so
-passwords and verification codes never pass through `agent-browser` CLI argv,
-stdout, stderr, logs, activity streams, or flow recordings.
+sensitive values never pass through `agent-browser` CLI argv, stdout,
+stderr, logs, activity streams, or flow recordings.
 """
 import asyncio
 import base64
 import json
 import re
-import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -56,102 +55,6 @@ FOCUS_PROBE = r"""(() => {
   } catch (e) {}
   return {origin: window.origin, ok: true, reason: '', depth, maxLength: el.maxLength};
 })()"""
-
-MAIL_EXTRACT_JS = r"""((sender, allowClick, maxAgeMs, skipNav) => {
-  const s = (sender || '').toLowerCase().trim();
-  const cutoff = Date.now() - (maxAgeMs || 300000);
-  const parseDateTitle = (el) => {
-    if (!el) return null;
-    const raw = (el.getAttribute('title') || el.getAttribute('aria-label') || '').trim();
-    if (!raw) return null;
-    const norm = raw.replace(/[\u00a0\u202f]/g, ' ').replace(/\s+at\s+/i, ', ');
-    const ms = Date.parse(norm);
-    return Number.isFinite(ms) ? ms : null;
-  };
-  const normHash = (h) => {
-    try { return decodeURIComponent(String(h || '').replace(/\+/g, ' ')).toLowerCase().trim(); }
-    catch (e) { return String(h || '').replace(/\+/g, ' ').toLowerCase().trim(); }
-  };
-  const extractCode = (text) => {
-    if (!text) return null;
-    const clean = text.replace(/[\u00a0\u202f]/g, ' ');
-    const labeledNum = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|identification\s*code|temporary\s*(?:identification\s*)?code|sign[- ]?in\s*code|log[- ]?in\s*code|auth(?:entication)?\s*code|access\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is|enter\s+(?:this\s+)?code)\s*[:#-]?\s*\n?\s*(\d{4,8})\b/i);
-    if (labeledNum) return labeledNum[1];
-    const lineCode = clean.match(/^\s*(\d{6,8})\s*$/m);
-    if (lineCode) return lineCode[1];
-    if (/(?:verif|code|otp|passcode|security|identification|sign\s*in|log\s*in|one[- ]time)/i.test(clean)) {
-      const six = clean.match(/\b(\d{6})\b/);
-      if (six) return six[1];
-      const longNum = clean.match(/\b(\d{7,8})\b/);
-      if (longNum) return longNum[1];
-    }
-    const labeledAlpha = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|identification\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is)\s*[:#-]?\s*\n?\s*([A-Z0-9]{4,8})\b/i);
-    if (labeledAlpha && /\d/.test(labeledAlpha[1])) return labeledAlpha[1];
-    return null;
-  };
-  const isGmail = location.hostname === 'mail.google.com';
-  if (!isGmail) {
-    const body = document.querySelector('[data-otp-body]') || document.body;
-    const text = (body && body.innerText) || '';
-    if (s && !text.toLowerCase().includes(s)) return { state: 'none' };
-    const code = extractCode(text);
-    return code ? { state: 'found', code } : { state: 'none' };
-  }
-  const bodies = [...document.querySelectorAll('.a3s')].filter(el => el.offsetParent !== null);
-  const mainText = (document.querySelector('[role=main]')?.innerText || '').toLowerCase();
-  if (bodies.length > 0 && (!s || mainText.includes(s))) {
-    const dates = [...document.querySelectorAll('span.g3[title]')];
-    const latestDateMs = dates.length ? parseDateTitle(dates[dates.length - 1]) : null;
-    if (latestDateMs === null || latestDateMs >= cutoff) {
-      const latest = bodies[bodies.length - 1].innerText || '';
-      const code = extractCode(latest);
-      if (code) return { state: 'found', code };
-    }
-  }
-  const hash = location.hash || '';
-  const inThreadView = /^#search\/[^/]+\/[^/]+/.test(hash)
-    || /^#(inbox|all|sent|starred|snoozed|imp|label\/[^/]+)\/[^/]+/.test(hash);
-  if (skipNav && inThreadView) {
-    return { state: 'loading_thread' };
-  }
-  const rows = [...document.querySelectorAll('tr.zA')];
-  for (const row of rows.slice(0, 12)) {
-    const txt = (row.innerText || '').toLowerCase();
-    if (s && !txt.includes(s)) continue;
-    if (!/(verif|code|otp|passcode|security|confirm|sign.?in|log.?in|one.?time|identif|2fa|mfa)/.test(txt)) continue;
-    const dateEl = row.querySelector('td.xW span[title]')
-      || row.querySelector('td.xW [aria-label]')
-      || row.querySelector('span[title]');
-    const rowMs = parseDateTitle(dateEl);
-    let isFresh;
-    if (rowMs !== null) {
-      isFresh = rowMs >= cutoff;
-    } else {
-      isFresh = row.classList.contains('zE') || /\b(0|1|2|3|4|5)\s*min/i.test(txt);
-    }
-    if (!isFresh) continue;
-    if (allowClick) { row.click(); return { state: 'opened' }; }
-    const snippetCode = extractCode(row.innerText || '');
-    if (snippetCode) return { state: 'found', code: snippetCode };
-  }
-  if (skipNav) {
-    return { state: 'loading_thread' };
-  }
-  const wantHash = '#search/' + encodeURIComponent((sender || 'verification') + ' newer_than:1d');
-  if (allowClick) {
-    if (normHash(hash) !== normHash(wantHash)) {
-      location.hash = wantHash;
-      return { state: 'searching' };
-    }
-    const now = Date.now();
-    if (!window.__abOtpRefreshAt || now - window.__abOtpRefreshAt >= 4000) {
-      window.__abOtpRefreshAt = now;
-      const refresh = document.querySelector('[aria-label="Refresh"], [data-tooltip="Refresh"]');
-      if (refresh) refresh.click();
-    }
-  }
-  return { state: 'none' };
-})"""
 
 ACTIVE_VALUE_LEN_JS = r"""(() => {
   let el = document.activeElement;
@@ -480,99 +383,3 @@ async def cdp_vault_fill(
     finally:
         profile.clear()
 
-
-async def cdp_open_background_tab(cdp_url, url, wait_seconds=8):
-    """Open a URL in a background tab via raw CDP without switching agent-browser's active tab or refs."""
-    ws_url = validate_local_cdp_url(cdp_url)
-    http = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=None, sock_connect=10))
-    ws = None
-    try:
-        ws = await http.ws_connect(ws_url, max_msg_size=16 * 1024 * 1024, autoping=True)
-        await ws.send_str(json.dumps({
-            "id": 1, "method": "Target.createTarget",
-            "params": {"url": url, "background": True},
-        }))
-        target_id = None
-        async for msg in ws:
-            if msg.type != WSMsgType.TEXT:
-                continue
-            data = json.loads(msg.data)
-            if data.get("id") == 1:
-                if "error" in data:
-                    return None
-                target_id = (data.get("result") or {}).get("targetId")
-                break
-    finally:
-        if ws is not None:
-            await ws.close()
-        await http.close()
-    if not target_id:
-        return None
-    deadline = time.monotonic() + max(1, wait_seconds)
-    async with Cdp(ws_url, target_id) as bg:
-        while time.monotonic() < deadline:
-            try:
-                ready = await bg.evaluate("document.readyState === 'complete' && (document.body?.innerText || '').trim().length > 40")
-                if ready:
-                    break
-            except CdpError:
-                pass
-            await asyncio.sleep(0.5)
-    return target_id
-
-
-async def cdp_email_otp(
-    cdp_url, active_target_id, mail_target_id, focus_fn, pinned_origin,
-    sender, target, label="Verification Code", wait_seconds=20, allow_http_loopback=False,
-    max_age_ms=300000,
-):
-    """Read a fresh verification code from one or more background mail tabs and fill the login tab over CDP."""
-    async with Cdp(cdp_url, active_target_id) as active_cdp:
-        tree = await active_cdp.call("Page.getFrameTree")
-        live_url = tree.get("frameTree", {}).get("frame", {}).get("url", "")
-        if origin_of(live_url, allow_http_loopback) != pinned_origin:
-            return {"status": "origin_changed", "detail": "target", "fields": []}
-
-    mail_ids = [mail_target_id] if isinstance(mail_target_id, str) else [m for m in (mail_target_id or []) if m]
-    if not mail_ids:
-        return {"status": "no_mail_tab", "fields": []}
-
-    deadline = time.monotonic() + max(1, min(90, int(wait_seconds)))
-    code = None
-    opened_at = {}
-    while True:
-        now = time.monotonic()
-        for mid in mail_ids:
-            skip_nav = (mid in opened_at) and ((now - opened_at[mid]) < 6.0)
-            expr = f"{MAIL_EXTRACT_JS}({json.dumps(sender or '')}, true, {int(max_age_ms)}, {'true' if skip_nav else 'false'})"
-            val = None
-            try:
-                async with Cdp(cdp_url, mid) as mail_cdp:
-                    val = await mail_cdp.evaluate(expr)
-            except (CdpError, OSError, aiohttp.ClientError, asyncio.TimeoutError):
-                val = None
-            if isinstance(val, dict):
-                st = val.get("state")
-                if st == "opened":
-                    opened_at[mid] = time.monotonic()
-                elif st == "found":
-                    cand = str(val.get("code") or "").strip()
-                    if 4 <= len(cand) <= 12 and not any(ord(c) < 32 or ord(c) == 127 for c in cand):
-                        code = cand
-                        break
-        if code or time.monotonic() >= deadline:
-            break
-        await asyncio.sleep(1.0)
-
-    if not code:
-        return {"status": "not_found", "fields": []}
-
-    items = [({"target": target, "label": label}, code)]
-    code = ""
-    try:
-        filled = await cdp_fill(cdp_url, active_target_id, focus_fn, pinned_origin, items, allow_http_loopback)
-    except FillAbort as exc:
-        return {"status": exc.status, "detail": exc.detail, "fields": exc.filled}
-    finally:
-        items.clear()
-    return {"status": "filled", "source": "mail_tab", "fields": filled}

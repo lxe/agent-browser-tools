@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Cohesive tailnet human-handoff CLI for Agent Browser.
 
-Automates repeatable browser workflows (mobile viewport, SPA waits, autofill ->
-encrypted vault -> tailnet handoff escalation, protected email-OTP extraction
-inside the daemon, and full-screen mobile verification proxy):
+Automates repeatable browser workflows (mobile/custom viewports, SPA waits,
+autofill -> encrypted vault -> tailnet handoff escalation, generic stdin CDP
+fill for Shadow DOM / iframe / controlled inputs, and full-screen mobile
+verification proxy):
 
   agent-browser-handoff open [--session main] https://example.com [--new-tab] [--wait] [--ephemeral]
   agent-browser-handoff login [--session main] [--url URL] [--name ENTRY] [--submit]
-  agent-browser-handoff otp [--session main] [--sender NAME] [--from-tab N] [--submit]
+  agent-browser-handoff fill [--session main] TARGET --stdin [--submit] [--submit-target @eN]
   agent-browser-handoff click [--session main] TARGET [--timeout 12]
   agent-browser-handoff verify [--session main] [--ref @e7 | --selector CSS | --full]
   agent-browser-handoff credential [--session main] --field @e3:Email --field @e5:Password
   agent-browser-handoff sync-profile [--from helium:Default] [--to PATH] [--dry-run]
-  agent-browser-handoff wait [--session main] [--from-url URL] [--timeout 15]
+  agent-browser-handoff wait [--session main] [--from-url URL | --until-change] [--timeout 15]
   agent-browser-handoff status [--session main]
 """
 import argparse
@@ -35,7 +36,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlsplit
 
 
 def _load_cdp_bridge():
@@ -141,41 +142,67 @@ DETECT_LOGIN_JS = r"""(() => {
   const classify = doc => {
     const bad = new Set(['hidden','checkbox','radio','file','submit','button','reset','image','range','color','search']);
     const inputs = collectDeep(doc, 'input').filter(el => !el.disabled && !el.readOnly && vis(el) && !bad.has((el.type || 'text').toLowerCase()));
+    const pwIndex = inputs.findIndex(el => {
+      const type = (el.type || 'text').toLowerCase();
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      return type === 'password' || ac.includes('password');
+    });
+    const pwForm = pwIndex >= 0 ? inputs[pwIndex].form : null;
     const fields = [];
-    let hasPw = false;
-    for (const el of inputs) {
+    let hasPw = pwIndex >= 0;
+    let hasIdentifier = false;
+    for (let idx = 0; idx < inputs.length; idx++) {
+      const el = inputs[idx];
       const type = (el.type || 'text').toLowerCase();
       const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
       const lbl = labelFor(el).replace(/\u00a0/g, ' ').trim();
-      const hint = (lbl + ' ' + (el.name || '') + ' ' + (el.id || '') + ' ' + ac).toLowerCase();
       let kind = '';
-      if (type === 'password' || ac.includes('password') || /\bpass(word|phrase)\b/.test(hint)) {
-        kind = 'password'; hasPw = true;
-      } else if (ac === 'one-time-code' || /\b(otp|one[- ]time|verification|passcode|security\s*code|enter\s*code|2fa|mfa|pin)\b/.test(hint)) {
+      if (type === 'password' || ac.includes('password')) {
+        kind = 'password';
+      } else if (ac === 'one-time-code') {
         kind = 'otp';
-      } else if (type === 'email' || ac === 'email' || /\bemail\b/.test(hint)) {
-        kind = 'email';
-      } else if (ac === 'username' || /\b(user(name|id)?|login|account|member)\b/.test(hint)) {
-        kind = 'username';
+      } else if (type === 'email' || ac === 'email') {
+        kind = 'email'; hasIdentifier = true;
+      } else if (ac === 'username') {
+        kind = 'username'; hasIdentifier = true;
       }
       if (!kind) continue;
       const inShadow = (typeof el.getRootNode === 'function' ? el.getRootNode() : doc) !== doc;
       const cleanLabel = (lbl || (kind === 'password' ? 'Password' : kind === 'email' ? 'Email' : kind === 'otp' ? 'Code' : 'Username')).slice(0, 60);
-      fields.push({ label: cleanLabel, kind, selector: inShadow ? '' : cssFor(el), inShadow, hasValue: el.value.length > 0 });
+      fields.push({ idx, label: cleanLabel, kind, selector: inShadow ? '' : cssFor(el), inShadow, hasValue: el.value.length > 0 });
     }
+    // Structural fallback (language-agnostic): if a password field exists with no explicit
+    // type=email / autocomplete=username field, pair it with the immediately preceding text/tel input.
+    if (hasPw && !hasIdentifier) {
+      for (let i = pwIndex - 1; i >= 0; i--) {
+        const el = inputs[i];
+        const type = (el.type || 'text').toLowerCase();
+        if (type !== 'text' && type !== 'tel' && type !== '') continue;
+        if (pwForm && el.form && el.form !== pwForm) continue;
+        const lbl = labelFor(el).replace(/\u00a0/g, ' ').trim();
+        const inShadow = (typeof el.getRootNode === 'function' ? el.getRootNode() : doc) !== doc;
+        fields.unshift({ idx: i, label: (lbl || 'Username').slice(0, 60), kind: 'username', selector: inShadow ? '' : cssFor(el), inShadow, hasValue: el.value.length > 0 });
+        break;
+      }
+    }
+    fields.sort((a, b) => a.idx - b.idx);
+    const cleanFields = fields.map(({ idx, ...rest }) => rest);
     const buttons = [];
     for (const b of collectDeep(doc, 'button, input[type=submit]')) {
       if (!vis(b) || b.disabled) continue;
+      const explicitType = (b.getAttribute('type') || '').toLowerCase();
+      const isSubmit = b.tagName === 'INPUT'
+        ? explicitType === 'submit'
+        : (explicitType === 'submit' || (!explicitType && Boolean(b.form)));
+      if (!isSubmit) continue;
       const text = (b.tagName === 'INPUT' ? b.value : b.textContent || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
-      const exactAction = /^(sign\s*in|log\s*in|continue|next|submit|verify|confirm)$/i.test(text);
-      if (exactAction || (b.type === 'submit' && !/create\s+account|register|sign\s*up|cancel|forgot/i.test(text))) {
-        const inShadow = (typeof b.getRootNode === 'function' ? b.getRootNode() : doc) !== doc;
-        buttons.push({ label: text.slice(0, 60) || 'Sign in', selector: inShadow ? '' : cssFor(b), inShadow, priority: exactAction ? 2 : 1 });
-      }
+      const inShadow = (typeof b.getRootNode === 'function' ? b.getRootNode() : doc) !== doc;
+      const sameForm = Boolean(pwForm && b.form === pwForm);
+      buttons.push({ label: text.slice(0, 60) || 'Submit', selector: inShadow ? '' : cssFor(b), inShadow, priority: sameForm ? 2 : 1 });
     }
     buttons.sort((a, b) => b.priority - a.priority);
-    const score = (hasPw ? 10 : 0) + fields.length * 2 + (buttons.length ? 1 : 0);
-    return { fields, submit: buttons[0] || null, score };
+    const score = (hasPw ? 10 : 0) + cleanFields.length * 2 + (buttons.length ? 1 : 0);
+    return { fields: cleanFields, submit: buttons[0] || null, score };
   };
   let best = { frameSelector: null, ...classify(document) };
   for (const fr of collectDeep(document, 'iframe')) {
@@ -224,9 +251,8 @@ PAGE_STATE_JS = r"""(() => {
     try { if (fr.contentDocument && fr.contentDocument.defaultView.origin === window.origin) docs.push(fr.contentDocument); }
     catch (e) {}
   }
-  const headings = [], buttons = [], errors = [], accountHints = [];
+  const headings = [], buttons = [], errors = [];
   let hasPw = false, hasOtp = false, busy = false, elemCount = 0;
-  const emailHintRe = /(?:[a-zA-Z0-9._%+-]+|\*{2,}[a-zA-Z0-9._%+-]*)@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
   for (const doc of docs) {
     for (const h of collectDeep(doc, 'h1,h2,h3')) {
       if (!vis(h)) continue;
@@ -251,27 +277,17 @@ PAGE_STATE_JS = r"""(() => {
       const type = (inp.type || 'text').toLowerCase();
       const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
       if (ac !== 'one-time-code' && !vis(inp)) continue;
-      const hint = (type + ' ' + ac + ' ' + (inp.name || '') + ' ' + (inp.id || '') + ' ' + (inp.getAttribute('aria-label') || '')).toLowerCase();
       if (type === 'password') hasPw = true;
-      if (ac === 'one-time-code' || /\b(otp|code|passcode|2fa|mfa|pin)\b/.test(hint)) hasOtp = true;
+      if (ac === 'one-time-code') hasOtp = true;
     }
-    for (const err of collectDeep(doc, '[role=alert], .error, .alert-danger, [aria-invalid=true]')) {
+    for (const err of collectDeep(doc, '[role=alert], [aria-invalid=true]')) {
       if (!vis(err)) continue;
       const t = err.textContent.replace(/\s+/g, ' ').trim();
       if (t && t.length < 180 && !errors.includes(t)) errors.push(t);
     }
-    const docText = (doc.body?.innerText || '').slice(0, 4000);
-    for (const m of docText.matchAll(emailHintRe)) {
-      const h = m[0].toLowerCase();
-      if (!accountHints.includes(h) && accountHints.length < 3) accountHints.push(h);
-    }
   }
-  const bodyText = (document.body?.innerText || '').trim();
-  const bodyLen = bodyText.length;
+  const bodyLen = (document.body?.innerText || '').trim().length;
   const shadowLen = headings.join(' ').length + buttons.join(' ').length;
-  if (!busy && bodyLen > 0 && bodyLen < 120 && shadowLen < 20 && /^(loading|please wait|redirecting|signing in)\b/i.test(bodyText)) {
-    busy = true;
-  }
   return {
     url: location.href,
     title: document.title,
@@ -283,7 +299,6 @@ PAGE_STATE_JS = r"""(() => {
     textLen: Math.max(bodyLen, shadowLen),
     elemCount,
     busy,
-    accountHints,
   };
 })()"""
 
@@ -822,7 +837,7 @@ def verify_fields_resolvable(browser, fields):
             fail("field_unresolvable:" + f["label"])
 
 
-def find_vault_meta(url):
+def find_vault_entry(url):
     """Query local agent-browser-credentials --find (exact origin first, then same-site)."""
     if not url.startswith("https://"):
         return None
@@ -838,81 +853,11 @@ def find_vault_meta(url):
         return None
     exact = data.get("entries") or []
     if exact:
-        return exact[0]
+        return exact[0].get("name")
     same_site = data.get("same_site") or []
     if len(same_site) == 1:
-        return same_site[0]
+        return same_site[0].get("name")
     return None
-
-
-def find_vault_entry(url):
-    meta = find_vault_meta(url)
-    return meta.get("name") if isinstance(meta, dict) else None
-
-
-def resolve_tab_spec(tabs, spec, exclude_target_id=None):
-    """Resolve a tab reference given as t<N>, label, CDP targetId, or 0-based index."""
-    if spec is None:
-        return None
-    raw = str(spec).strip()
-    if not raw:
-        return None
-    for t in tabs:
-        tid = t.get("targetId")
-        if not tid or tid == exclude_target_id:
-            continue
-        if raw in (t.get("tabId"), t.get("label"), tid):
-            return tid
-    if raw.isdigit():
-        idx = int(raw)
-        if 0 <= idx < len(tabs):
-            tid = tabs[idx].get("targetId")
-            if tid and tid != exclude_target_id:
-                return tid
-    return None
-
-
-def configured_mail_urls():
-    p = config_path()
-    if p.is_file():
-        try:
-            raw = json.loads(p.read_text())
-            urls = raw.get("mail_urls")
-            if isinstance(urls, list):
-                clean = [u.strip() for u in urls if isinstance(u, str) and u.strip().startswith("https://")]
-                if clean:
-                    return clean[:4]
-        except Exception:
-            pass
-    return ["https://mail.google.com/"]
-
-
-def gmail_url_for_account(email):
-    return "https://mail.google.com/mail/u/?authuser=" + quote(email.strip(), safe="@._+-")
-
-
-def infer_otp_hints(current_url, page_state, explicit_account=""):
-    """Collect exact email and domain hints for multi-account Gmail selection (never reads inputs)."""
-    emails, domains = [], []
-
-    def add_hint(val):
-        v = (val or "").strip().lower()
-        if "@" not in v:
-            return
-        local, dom = v.rsplit("@", 1)
-        if dom and "." in dom and dom not in domains:
-            domains.append(dom)
-        if local and "*" not in local and not local.startswith("•") and v not in emails:
-            emails.append(v)
-
-    if explicit_account:
-        add_hint(explicit_account)
-    meta = find_vault_meta(current_url)
-    if isinstance(meta, dict):
-        add_hint(meta.get("username") or "")
-    for h in (page_state or {}).get("accountHints") or []:
-        add_hint(h)
-    return emails, domains
 
 
 def attach_post_submit(result, state, timed_out=False):
@@ -928,23 +873,6 @@ def attach_snapshot(out, browser, args):
         out["snapshot"] = browser.snapshot_text(interactive=True)
     elif getattr(args, "snapshot", False):
         out["snapshot"] = browser.snapshot_text(interactive=False)
-
-
-def ensure_active_target(browser, target_id):
-    if target_id and browser.active_target() != target_id:
-        browser.run("tab", target_id, check=False)
-
-
-def detect_otp_target(browser):
-    browser.run("frame", "main", check=False)
-    detected = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
-    if detected.get("frameSelector"):
-        browser.run("frame", detected["frameSelector"])
-    resolved, det_submit = resolve_refs_from_snapshot(
-        browser, detected.get("fields") or [], detected.get("submit")
-    )
-    otp_field = next((f for f in resolved if f["kind"] == "otp"), resolved[0] if len(resolved) == 1 else None)
-    return otp_field, det_submit
 
 
 def _arg_flag_value(args_list, flag):
@@ -1336,6 +1264,7 @@ def cmd_login(args, browser):
     all_prefilled = False
     if args.field:
         fields = args.field
+        has_pw_field = any(f["kind"] == "password" for f in fields)
     else:
         browser.run("frame", "main", check=False)
         detected = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
@@ -1362,7 +1291,7 @@ def cmd_login(args, browser):
 
     # Step 2: Try the local encrypted vault automatically via protected Shadow-DOM-safe direct CDP fill.
     vault_entry = None
-    if has_pw_field and not args.no_vault and not args.force_handoff and not args.field and cdp_bridge is not None:
+    if has_pw_field and not args.no_vault and not args.force_handoff and cdp_bridge is not None:
         vault_entry = find_vault_entry(current_url)
         if vault_entry:
             cdp_ws = browser.cdp_url()
@@ -1427,11 +1356,17 @@ def cmd_login(args, browser):
     finish(result)
 
 
-def cmd_otp(args, browser):
+def cmd_fill(args, browser):
+    """Read a value from stdin and insert it into TARGET over direct local CDP."""
     browser.preflight()
     browser.run("stream", "disable", check=False)
     if cdp_bridge is None:
         fail("cdp_bridge_unavailable")
+    if not args.stdin:
+        fail("stdin_required")
+    value = sys.stdin.read().rstrip("\r\n")
+    if not value or len(value) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        fail("invalid_value")
 
     before_state = browser.page_state()
     current_url = before_state.get("url") or (browser.run("get", "url").get("url") or "")
@@ -1439,138 +1374,25 @@ def cmd_otp(args, browser):
     allow_loop = is_loopback_http(current_url)
     active_target_id = browser.active_target()
     cdp_ws = browser.cdp_url()
-
-    # Select or open background mail tab(s) BEFORE resolving @refs, because stock
-    # agent-browser activates newly created targets when pinTab is off.
-    mail_target_ids = []
-    if active_target_id and cdp_ws:
-        tabs = browser.tabs()
-        if args.from_tab is not None:
-            mid = resolve_tab_spec(tabs, args.from_tab, exclude_target_id=active_target_id)
-            if mid:
-                mail_target_ids = [mid]
-        else:
-            emails, domains = infer_otp_hints(current_url, before_state, args.account)
-            open_mail = []
-            for t in tabs:
-                tid = t.get("targetId")
-                if not tid or tid == active_target_id or t.get("active"):
-                    continue
-                u = t.get("url") or ""
-                if u.startswith("https://mail.google.com/") or (
-                    allow_loop and (u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:")) and "/mail" in u
-                ):
-                    open_mail.append(t)
-
-            def mail_rank(tab):
-                hay = ((tab.get("title") or "") + " " + (tab.get("url") or "")).lower()
-                if any(em in hay for em in emails):
-                    return 0
-                if any(dom in hay for dom in domains):
-                    return 1
-                return 2
-
-            open_mail.sort(key=mail_rank)
-            mail_target_ids = [t["targetId"] for t in open_mail]
-            has_hint_match = bool(open_mail and mail_rank(open_mail[0]) < 2)
-
-            if args.open_gmail and not allow_loop:
-                urls_to_open = []
-                if args.mail_url:
-                    if not any((t.get("url") or "").startswith(args.mail_url) for t in open_mail):
-                        urls_to_open.append(args.mail_url)
-                elif emails and not has_hint_match:
-                    urls_to_open.append(gmail_url_for_account(emails[0]))
-                elif not has_hint_match:
-                    for cu in configured_mail_urls():
-                        if not any((t.get("url") or "").startswith(cu) for t in open_mail):
-                            urls_to_open.append(cu)
-                opened_new = []
-                for mu in urls_to_open:
-                    try:
-                        nid = asyncio.run(cdp_bridge.cdp_open_background_tab(cdp_ws, mu, wait_seconds=8))
-                    except Exception:
-                        nid = None
-                    if nid and nid not in mail_target_ids:
-                        opened_new.append(nid)
-                # Put newly opened hinted/configured account tabs ahead of non-matching tabs.
-                mail_target_ids = opened_new + mail_target_ids
-                if opened_new:
-                    ensure_active_target(browser, active_target_id)
-
-    # Always make sure we are back on the login tab before resolving or validating @refs.
-    ensure_active_target(browser, active_target_id)
-
-    target = args.target
-    label = args.label
-    submit_target = args.submit_target
-    if target:
-        # If an explicit @ref was invalidated by a newly discovered tab, re-detect cleanly.
-        box = browser.run("get", "box", target, check=False)
-        if not isinstance(box, dict) or not box.get("width") or not box.get("height"):
-            otp_field, det_submit = detect_otp_target(browser)
-            if otp_field:
-                target = otp_field["target"]
-                label = label or otp_field["label"]
-                if not submit_target:
-                    submit_target = det_submit
-    else:
-        otp_field, det_submit = detect_otp_target(browser)
-        if not otp_field:
-            fail("no_otp_field_detected")
-        target = otp_field["target"]
-        label = label or otp_field["label"]
-        if not submit_target:
-            submit_target = det_submit
-    label = label or "Verification Code"
-
     if not active_target_id or not cdp_ws:
-        result = {"status": "failed", "detail": "cdp_unavailable"}
-    elif not mail_target_ids:
-        result = {"status": "no_mail_tab"}
-    else:
-        # Keep background Gmail tabs unthrottled while polling so XHR/thread renders aren't stalled.
-        live_tabs = []
-        for mid in mail_target_ids:
-            if not allow_loop:
-                if browser.run("tab", "keep", "live", mid, check=False) is not None:
-                    live_tabs.append(mid)
-        try:
-            result = asyncio.run(cdp_bridge.cdp_email_otp(
-                cdp_ws, active_target_id, mail_target_ids, browser.async_focus,
-                origin, args.sender, target, label=label, wait_seconds=args.wait,
-                allow_http_loopback=allow_loop,
-            ))
-        except cdp_bridge.CdpError as exc:
-            result = {"status": "failed", "detail": exc.code}
-        finally:
-            for mid in live_tabs:
-                browser.run("tab", "keep", "throttled", mid, check=False)
-            ensure_active_target(browser, active_target_id)
+        fail("cdp_unavailable")
 
-    if result.get("status") != "filled" and args.fallback_handoff:
-        ensure_active_target(browser, active_target_id)
-        box = browser.run("get", "box", target, check=False)
-        if not isinstance(box, dict) or not box.get("width") or not box.get("height"):
-            otp_field, det_submit = detect_otp_target(browser)
-            if otp_field:
-                target = otp_field["target"]
-                label = label or otp_field["label"]
-                if not submit_target:
-                    submit_target = det_submit
-        verify_fields_resolvable(browser, [{"target": target, "label": label}])
-        ensure_service()
-        rid = create({
-            "kind": "credential", "session": args.session,
-            "fields": [{"target": target, "label": label, "kind": "otp"}],
-            "origin": origin, "name": "", "timeout": args.timeout,
-            "ab_args": browser.ab_args, "ab_env": forwarded_env(),
-        })
-        result = wait_for(rid)
+    label = args.label or args.target
+    items = [({"target": args.target, "label": label}, value)]
+    value = ""
+    try:
+        filled = asyncio.run(cdp_bridge.cdp_fill(
+            cdp_ws, active_target_id, browser.async_focus, origin, items, allow_loop
+        ))
+    except cdp_bridge.FillAbort as exc:
+        finish({"status": exc.status, "detail": exc.detail, "fields": exc.filled})
+    except cdp_bridge.CdpError as exc:
+        fail("cdp_failed", detail=exc.code)
+    finally:
+        items.clear()
 
-    if result.get("status") == "filled" and args.submit:
-        ensure_active_target(browser, active_target_id)
-        # Check if the widget auto-submitted on the last digit (e.g. Clerk input-otp).
+    result = {"status": "filled", "target": args.target, "fields": filled}
+    if args.submit:
         time.sleep(0.4)
         cur = browser.page_state()
         auto_progressed = (
@@ -1581,17 +1403,25 @@ def cmd_otp(args, browser):
         if auto_progressed:
             result["submitted"] = True
             attach_post_submit(result, cur)
-        elif submit_target:
-            clicked = browser.smart_click(submit_target)
-            result["submitted"] = clicked
-            if clicked:
-                after, timed_out = browser.wait_post_submit(before_state)
-                attach_post_submit(result, after, timed_out=timed_out)
+        else:
+            btn = args.submit_target
+            if not btn:
+                browser.run("frame", "main", check=False)
+                det = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
+                if det.get("frameSelector"):
+                    browser.run("frame", det["frameSelector"])
+                _, btn = resolve_refs_from_snapshot(browser, [], det.get("submit"))
+            if btn:
+                clicked = browser.smart_click(btn)
+                result["submitted"] = clicked
+                if clicked:
+                    after, timed_out = browser.wait_post_submit(
+                        before_state, timeout=args.timeout,
+                        wait_text=args.wait_text, wait_selector=args.wait_selector,
+                    )
+                    attach_post_submit(result, after, timed_out=timed_out)
             else:
-                after = browser.page_state()
-                if before_state.get("hasOtpInput") and not after.get("hasOtpInput"):
-                    result["submitted"] = True
-                    attach_post_submit(result, after)
+                result["submitted"] = False
     attach_snapshot(result, browser, args)
     finish(result)
 
@@ -1724,27 +1554,18 @@ def main():
     lg.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     lg.add_argument("--timeout", type=int, default=600)
 
-    otp = sub.add_parser("otp", help="Extract a fresh email OTP from an open Gmail tab inside the daemon (zero code exposure)")
-    otp.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
-    otp.add_argument("--sender", default="", help="Expected sender/service keyword (e.g. acme, github)")
-    otp.add_argument("--from-tab", default=None,
-                     help="Explicit mail tab (t<N>, label, CDP targetId, or 0-based index; auto-finds/opens Gmail if omitted)")
-    otp.add_argument("--account", default="",
-                     help="Gmail account email for multi-account authuser selection (auto-inferred from vault/page when possible)")
-    otp.add_argument("--mail-url", default="",
-                     help="Explicit Gmail inbox URL to open if not already open (e.g. https://mail.google.com/mail/u/1/)")
-    otp.add_argument("--open-gmail", action=argparse.BooleanOptionalAction, default=True,
-                     help="Auto-open Gmail in a background tab if no matching mail tab is open yet (default: on)")
-    otp.add_argument("--target", default="", help="Explicit OTP input ref/selector (auto-detected if omitted)")
-    otp.add_argument("--label", default="", help="Label for the OTP field")
-    otp.add_argument("--wait", type=int, default=20, help="Seconds to poll mail tab for a fresh code")
-    otp.add_argument("--submit", action="store_true", help="Click the observed verify button after filling")
-    otp.add_argument("--submit-target", default="", help="Explicit ref/selector for verify button")
-    otp.add_argument("--fallback-handoff", action=argparse.BooleanOptionalAction, default=True,
-                     help="Fall back to a tailnet handoff link if no code is found (default: on)")
-    otp.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
-    otp.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
-    otp.add_argument("--timeout", type=int, default=600)
+    fl = sub.add_parser("fill", help="Fill any target from stdin over direct local CDP (Shadow DOM / iframe / React / OTP safe)")
+    fl.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    fl.add_argument("target", help="Element ref or CSS selector (e.g. @e12)")
+    fl.add_argument("--stdin", action="store_true", required=True, help="Read the value from stdin (never passed on CLI argv)")
+    fl.add_argument("--label", default="", help="Optional field label for status output")
+    fl.add_argument("--submit", action="store_true", help="Detect auto-submit or click the submit button after filling")
+    fl.add_argument("--submit-target", default="", help="Explicit ref/selector for submit button with --submit")
+    fl.add_argument("--wait-text", default="", help="Wait until this text appears after --submit")
+    fl.add_argument("--wait-selector", default="", help="Wait until this CSS selector is visible after --submit")
+    fl.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    fl.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
+    fl.add_argument("--timeout", type=int, default=12)
 
     ck = sub.add_parser("click", help="Click a target and wait for navigation, redirect, or SPA hydration")
     ck.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
@@ -1817,8 +1638,8 @@ def main():
     if args.command == "login":
         cmd_login(args, browser)
         return
-    if args.command == "otp":
-        cmd_otp(args, browser)
+    if args.command == "fill":
+        cmd_fill(args, browser)
         return
     ensure_service()
     if args.command == "credential":

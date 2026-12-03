@@ -143,22 +143,14 @@ def main():
         assert rc == 0 and res["status"] == "done", (rc, res)
         passed.append("verify:default-fullscreen")
 
-        # 6. Protected in-daemon email-OTP extraction + open --new-tab --wait + status --session
-        s6 = "abh-otp-" + secrets.token_hex(3)
+        # 6. Generic `fill --stdin --submit --snapshot-i` on standard OTP form + open --new-tab --wait + status --session
+        s6 = "abh-fill-" + secrets.token_hex(3)
         h.sessions.append(s6)
         otp_code = str(secrets.randbelow(900000) + 100000)
-        req = urllib.request.Request(
-            h.site + "/mail/set",
-            data=json.dumps({"sender": "Acme", "code": otp_code}).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=10) as r:
-            assert r.status == 200
-        p_open0 = h.cli(s6, "open", "--session", s6, h.site + "/mail?page=live-mail", "--wait")
+        p_open0 = h.cli(s6, "open", "--session", s6, h.site + "/login/plain?page=live-tab0", "--wait")
         r_open0, out0, err0, rc0 = h.finish(p_open0)
         cli_outputs.extend([out0, err0])
-        assert rc0 == 0 and r_open0["status"] == "open" and r_open0["viewport"] == [430, 840], (rc0, r_open0)
+        assert rc0 == 0 and r_open0["status"] == "open" and r_open0["viewport"] == [430, 840] and r_open0.get("tabId"), (rc0, r_open0)
 
         p_open1 = h.cli(s6, "open", "--session", s6, h.site + "/login/otp?page=live-otp", "--new-tab", "--wait")
         r_open1, out1, err1, rc1 = h.finish(p_open1)
@@ -169,72 +161,44 @@ def main():
         out_st, err_st = p_stat.communicate(timeout=30)
         cli_outputs.extend([out_st, err_st])
         st_json = json.loads(out_st)
-        assert len(st_json.get("tabs") or []) == 2, st_json
+        assert len(st_json.get("tabs") or []) == 2 and st_json.get("tab_count") == 2, st_json
 
-        p_otp = h.cli(s6, "otp", "--session", s6, "--sender", "acme", "--wait", "5", "--submit", "--no-fallback-handoff")
-        r_otp, out_otp, err_otp, rc_otp = h.finish(p_otp)
-        cli_outputs.extend([out_otp, err_otp])
-        assert rc_otp == 0 and r_otp["status"] == "filled" and r_otp.get("source") == "mail_tab", (rc_otp, r_otp)
-        assert r_otp.get("submitted") is True and r_otp.get("headings") == ["Signed in"], r_otp
-        assert r_otp.get("hasOtpInput") is False, r_otp
+        ref_otp = h.ref_for(s6, "Enter Code")
+        fill_proc = subprocess.run(
+            [sys.executable, str(HANDOFF / "handoff-cli.py"), "--ab-args", shlex.join(h.ab_args(s6)),
+             "fill", "--session", s6, ref_otp, "--stdin", "--submit", "--snapshot-i"],
+            input=otp_code + "\n", capture_output=True, text=True, timeout=60, env=h.env,
+        )
+        cli_outputs.extend([fill_proc.stdout, fill_proc.stderr])
+        r_otp = json.loads([l for l in fill_proc.stdout.splitlines() if l.strip()][-1])
+        assert fill_proc.returncode == 0 and r_otp["status"] == "filled" and r_otp.get("submitted") is True, (fill_proc.returncode, r_otp)
+        assert r_otp.get("headings") == ["Signed in"] and r_otp.get("hasOtpInput") is False, r_otp
+        assert isinstance(r_otp.get("snapshot"), str), r_otp
         got_otp = h.wait_fields("live-otp", {"otp": otp_code})
         assert got_otp.get("otp") == otp_code, got_otp
         ev_otp = h.wait_event("live-otp", "success")
         assert ev_otp is not None and ev_otp["data"].get("value") == otp_code, ev_otp
-        passed.append("otp:mail-tab-protected+new-tab+status")
+        passed.append("fill:stdin+submit+new-tab+status+snapshot")
 
-        # 6b. Clerk opacity:0 input-otp widget + auto-submit
+        # 6b. Generic `fill --stdin --submit` on opacity:0 one-time-code widget with auto-submit
         s6b = "abh-clerk-" + secrets.token_hex(3)
         h.sessions.append(s6b)
         clerk_code = str(secrets.randbelow(900000) + 100000)
-        req_c = urllib.request.Request(
-            h.site + "/mail/set",
-            data=json.dumps({"sender": "ClerkApp", "code": clerk_code}).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req_c, timeout=10) as r:
-            assert r.status == 200
-        r_c0, o_c0, e_c0, rc_c0 = h.finish(h.cli(s6b, "open", "--session", s6b, h.site + "/mail?page=live-cmail", "--wait"))
-        assert rc_c0 == 0, (rc_c0, r_c0)
-        r_c1, o_c1, e_c1, rc_c1 = h.finish(h.cli(s6b, "open", "--session", s6b, h.site + "/login/otp-clerk?page=live-clerk", "--new-tab", "--wait"))
+        r_c1, o_c1, e_c1, rc_c1 = h.finish(h.cli(s6b, "open", "--session", s6b, h.site + "/login/otp-clerk?page=live-clerk", "--wait"))
         assert rc_c1 == 0, (rc_c1, r_c1)
-        r_co, o_co, e_co, rc_co = h.finish(h.cli(s6b, "otp", "--session", s6b, "--sender", "ClerkApp", "--wait", "5", "--submit", "--no-fallback-handoff"))
-        cli_outputs.extend([o_c0, e_c0, o_c1, e_c1, o_co, e_co])
-        assert rc_co == 0 and r_co["status"] == "filled" and r_co.get("source") == "mail_tab", (rc_co, r_co)
-        assert r_co.get("submitted") is True and "Your new key" in (r_co.get("headings") or []), r_co
+        ref_clerk = h.ref_for(s6b, "Enter verification code")
+        fill_c = subprocess.run(
+            [sys.executable, str(HANDOFF / "handoff-cli.py"), "--ab-args", shlex.join(h.ab_args(s6b)),
+             "fill", "--session", s6b, ref_clerk, "--stdin", "--submit"],
+            input=clerk_code, capture_output=True, text=True, timeout=60, env=h.env,
+        )
+        cli_outputs.extend([o_c1, e_c1, fill_c.stdout, fill_c.stderr])
+        r_co = json.loads([l for l in fill_c.stdout.splitlines() if l.strip()][-1])
+        assert fill_c.returncode == 0 and r_co["status"] == "filled" and r_co.get("submitted") is True, (fill_c.returncode, r_co)
+        assert "Your new key" in (r_co.get("headings") or []), r_co
         ev_c = h.wait_event("live-clerk", "success")
         assert ev_c is not None and ev_c["data"].get("value") == clerk_code, ev_c
-        passed.append("otp:clerk-input-otp+auto-submit")
-
-        # 6c. 8-digit bank identification code + --from-tab t<N> + --snapshot-i
-        s6c = "abh-bank-" + secrets.token_hex(3)
-        h.sessions.append(s6c)
-        bank_code = str(secrets.randbelow(90000000) + 10000000)
-        req_b = urllib.request.Request(
-            h.site + "/mail/set",
-            data=json.dumps({"sender": "AcmeBank", "code": bank_code, "kind": "bank"}).encode(),
-            method="POST",
-            headers={"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req_b, timeout=10) as r:
-            assert r.status == 200
-        r_b0, o_b0, e_b0, rc_b0 = h.finish(h.cli(s6c, "open", "--session", s6c, h.site + "/mail?page=live-bmail", "--wait"))
-        assert rc_b0 == 0 and r_b0.get("tabId"), (rc_b0, r_b0)
-        mail_tab_id = r_b0["tabId"]
-        r_b1, o_b1, e_b1, rc_b1 = h.finish(h.cli(s6c, "open", "--session", s6c, h.site + "/login/otp?page=live-botp", "--new-tab", "--wait"))
-        assert rc_b1 == 0, (rc_b1, r_b1)
-        r_bo, o_bo, e_bo, rc_bo = h.finish(h.cli(
-            s6c, "otp", "--session", s6c, "--sender", "AcmeBank",
-            "--from-tab", mail_tab_id, "--wait", "5", "--submit", "--snapshot-i", "--no-fallback-handoff",
-        ))
-        cli_outputs.extend([o_b0, e_b0, o_b1, e_b1, o_bo, e_bo])
-        assert rc_bo == 0 and r_bo["status"] == "filled" and r_bo.get("source") == "mail_tab", (rc_bo, r_bo)
-        assert r_bo.get("submitted") is True and "Signed in" in (r_bo.get("headings") or []), r_bo
-        assert isinstance(r_bo.get("snapshot"), str), r_bo
-        ev_b = h.wait_event("live-botp", "success")
-        assert ev_b is not None and ev_b["data"].get("value") == bank_code, ev_b
-        passed.append("otp:8digit-bank+from-tab-id+snapshot")
+        passed.append("fill:opacity0-one-time-code+auto-submit")
 
         # 7. Cohesive `login --submit` post-submit SPA state reporting
         s7 = "abh-spa-" + secrets.token_hex(3)
@@ -446,7 +410,7 @@ def main():
         passed.append("profile:persistent+lock-guard+ephemeral")
 
         # Secret hygiene check
-        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, bank_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user]
+        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user]
         for text in cli_outputs:
             for s in secrets_list:
                 assert s not in text, "secret leaked in CLI output"

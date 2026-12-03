@@ -4,7 +4,7 @@ Standalone persistent-profile wrapper, encrypted credential manager, on-demand T
 
 ## Why a standalone wrapper?
 
-Stock upstream `agent-browser` already provides `tab list`, `get cdp-url`, and `focus @ref` (which pierces open Shadow DOM and same-origin iframes via Chromium's AXTree). `agent-browser-tools` pairs those primitives with a direct local Chromium CDP bridge (`handoff/cdp_bridge.py`) so sensitive inputs, encrypted vault decryption, email OTP extraction, and mobile human handoffs happen strictly in memory on localhost without ever touching CLI arguments, stdout, logs, activity streams, or LLM context.
+Stock upstream `agent-browser` already provides `tab list`, `get cdp-url`, and `focus @ref` (which pierces open Shadow DOM and same-origin iframes via Chromium's AXTree). `agent-browser-tools` pairs those primitives with a direct local Chromium CDP bridge (`handoff/cdp_bridge.py`) so password decryption, stdin input insertion, and mobile human handoffs happen strictly in memory on localhost without ever touching CLI arguments, stdout, logs, activity streams, or LLM context.
 
 ## What's included
 
@@ -12,10 +12,10 @@ Stock upstream `agent-browser` already provides `tab list`, `get cdp-url`, and `
    - Keeps a dedicated persistent Chromium/Chrome/Helium profile (e.g. `~/.agent-browser/profiles/helium-agent`) so cookies, `localStorage`, `IndexedDB`, 2FA trusted-device tokens, and in-memory SSO session cookies survive across agent turns on `--session main`.
    - Guards against concurrent profile corruption with a `SingletonLock` check and supports `--ephemeral` isolated clones when parallel browsers are needed.
    - Syncs from a desktop browser profile **only** on explicit `agent-browser-handoff sync-profile [--from helium:Default|chrome:Default] [--dry-run]`, never automatically overwriting fresh agent sessions.
-2. **Direct local CDP secret bridge (`handoff/cdp_bridge.py`):**
-   - **Cohesive `login` ladder (`agent-browser-handoff login`):** Auto-detects login inputs and submit buttons across light DOM, open Shadow DOM (e.g. Salesforce LWC), and same-origin iframes → submits if browser-autofilled → fills from the encrypted AES-256-GCM vault over direct local CDP (`Fetch` navigation hold + origin/editable probe + `Input.insertText` with React/framework fallback) → falls back to a single-use Tailscale phone handoff link with optional **Save to vault**.
-   - **Protected email-OTP bridge (`agent-browser-handoff otp`):** Opens Gmail in a background tab if needed (`Target.createTarget` with `background: true`, preserving `@ref`s on the login tab), extracts a fresh verification code strictly over local CDP, handles `opacity: 0` `one-time-code` inputs (e.g. Clerk `input-otp`) and auto-submit, and falls back to tailnet handoff if no code arrives.
-   - **SPA/redirect-aware navigation (`open`, `click`, `wait`, `status`):** Automatically sets a `430×840` mobile viewport (`--no-mobile` for desktop) and waits for slow redirects or empty-shell Shadow DOM hydration.
+2. **Direct local CDP fill bridge (`handoff/cdp_bridge.py`):**
+   - **Cohesive `login` ladder (`agent-browser-handoff login`):** Uses standard HTML/ARIA semantics (or explicit `--field @ref:Label:kind`) across light DOM, open Shadow DOM, and same-origin iframes → submits if browser-autofilled → fills from the encrypted AES-256-GCM vault over direct local CDP (`Fetch` navigation hold + origin/editable probe + `Input.insertText` with native prototype value-setter fallback) → falls back to a single-use Tailscale phone handoff link with optional **Save to vault**.
+   - **Generic stdin CDP fill (`agent-browser-handoff fill TARGET --stdin`):** Site-agnostic direct CDP input insertion for OTPs or sensitive values from any source (MCP, CLI pipe, webmail, SMS) across Shadow DOM, same-origin iframes, `opacity: 0` `one-time-code` overlays, and controlled React inputs — detects auto-submit or clicks `--submit-target`.
+   - **SPA/redirect-aware navigation (`open`, `click`, `wait`, `status`):** Supports `--label`, `--viewport WxH`, `--wait-text`, `--wait-selector`, `--until-change`, and one-trip `--snapshot-i`.
 3. **Encrypted local credential manager (`agent-browser-credentials`):**
    - Loopback-only (`127.0.0.1:4849`) systemd user service for adding sign-ins or importing Chrome/Helium password CSV exports directly into `~/.agent-browser/auth/` (AES-256-GCM).
    - Password-free metadata lookup (`--find HTTPS_URL`) matching exact origin first, then unambiguous same-site `eTLD+1` subdomains (`www.example.com` ↔ `auth.example.com`).
@@ -67,17 +67,6 @@ Point stock `agent-browser` at your Chromium/Chrome/Helium binary, default sessi
 }
 ```
 
-For multi-account Gmail OTP extraction, you can also list inbox URLs in `~/.config/agent-browser-handoff/config.json`:
-
-```json
-{
-  "mail_urls": [
-    "https://mail.google.com/mail/u/0/",
-    "https://mail.google.com/mail/u/1/"
-  ]
-}
-```
-
 ## Usage
 
 ```bash
@@ -90,8 +79,8 @@ agent-browser-handoff open https://console.example.com --new-tab --viewport 1280
 # Authenticate: autofill -> encrypted vault -> tailnet phone handoff
 agent-browser-handoff login --url https://example.com/login --name example --submit --snapshot-i
 
-# Fill an email verification code from an open/background Gmail tab (multi-account aware, zero code exposure)
-agent-browser-handoff otp --sender example --submit --snapshot-i
+# Insert a verification code (from any service/tool) over stdin via direct local CDP
+printf '%s' "$CODE" | agent-browser-handoff fill @e12 --stdin --submit --snapshot-i
 
 # Hand off a CAPTCHA, bot check, or interactive 2FA to your phone
 agent-browser-handoff verify
@@ -114,7 +103,7 @@ agent-browser-handoff sync-profile --dry-run
 
 ## Security & boundaries
 
-- **Zero secret exposure:** Passwords and verification codes never appear in stdout, stderr, CLI argv, logs, recordings, or model context. Streaming and recording are disabled during credential entry.
+- **Zero password exposure:** Passwords never appear in stdout, stderr, CLI argv, logs, recordings, or model context. Streaming and recording are disabled during credential entry. Short-lived one-time codes (OTPs) can be retrieved by the model using any available tool/service and inserted cleanly over stdin (`fill --stdin`).
 - **No stealth or CAPTCHA bypass:** This project does not spoof fingerprints or bypass anti-bot checks. Verification gates are handed directly to the human owner over their private tailnet.
 - **Origin pinning:** Vault and phone credential fills verify the active page origin before typing and hold top-level document navigations via CDP `Fetch` while filling.
 

@@ -16,7 +16,6 @@ import sys
 from aiohttp import web
 
 RESULTS = {}
-MAIL_BOX = {"sender": "Example", "code": ""}
 PORT = 0
 
 RECORD_JS = r"""
@@ -116,7 +115,7 @@ customElements.define('c-scp-login', class extends HTMLElement {
   constructor() { super(); const r = this.attachShadow({mode: 'open'});
     r.innerHTML = '<h1>Welcome to Portal</h1><h2>Log In</h2>' +
       '<c-input-email></c-input-email><c-input-password></c-input-password>' +
-      '<button type=submit id=create-btn>Create Account</button>' +
+      '<button type=button id=create-btn>Create Account</button>' +
       '<button type=submit id=login-btn>Log In</button>';
     r.getElementById('login-btn').addEventListener('click', () => {
       rec('submit', {clicked: 'login'});
@@ -232,31 +231,6 @@ if (new URLSearchParams(location.search).get('push') === '1') {
     raise web.HTTPNotFound()
 
 
-async def mail_set(request):
-    data = await request.json()
-    MAIL_BOX["sender"] = "".join(c for c in str(data.get("sender", "Example")) if c.isalnum() or c in " .-_")[:40] or "Example"
-    MAIL_BOX["code"] = "".join(c for c in str(data.get("code", "")) if c.isalnum())[:12]
-    MAIL_BOX["kind"] = str(data.get("kind", "default"))[:20]
-    return web.json_response({"ok": True})
-
-
-async def mail_page(request):
-    pid = request.query.get("page", "mail")
-    sender = "".join(c for c in request.query.get("sender", MAIL_BOX["sender"]) if c.isalnum() or c in " .-_")[:40] or "Example"
-    code = "".join(c for c in request.query.get("code", MAIL_BOX["code"]) if c.isalnum())[:12]
-    kind = request.query.get("kind", MAIL_BOX.get("kind", "default"))
-    if kind == "bank":
-        line = "<p>Use this temporary identification code: <strong>" + html.escape(code) + "</strong></p>"
-    else:
-        line = "<p>Your verification code is: <strong>" + html.escape(code) + "</strong></p>"
-    body = ("<main><h1>Inbox</h1><article data-otp-body>"
-            "<p>From: " + html.escape(sender) + " Notifications</p>"
-            "<p>Use this one-time verification code to finish signing in:</p>"
-            + line +
-            "</article></main>")
-    return page("Inbox - Mail", body, "", pid)
-
-
 async def frame_login(request):
     return page("Frame form", "<label for=user>Email</label><input id=user><label for=pass>Password</label>"
                 "<input id=pass type=password>", "watch(user,'user');watch(pass,'pass');",
@@ -369,8 +343,6 @@ async def main():
     args = parser.parse_args()
     app = web.Application()
     app.router.add_get("/login/{kind}", login)
-    app.router.add_post("/mail/set", mail_set)
-    app.router.add_get("/mail", mail_page)
     app.router.add_get("/frame/login", frame_login)
     app.router.add_get("/verify/{kind}", verify)
     app.router.add_post("/record", record)
