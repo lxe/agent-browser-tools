@@ -207,6 +207,35 @@ def main():
         assert ev_c is not None and ev_c["data"].get("value") == clerk_code, ev_c
         passed.append("otp:clerk-input-otp+auto-submit")
 
+        # 6c. 8-digit bank identification code + --from-tab t<N> + --snapshot-i
+        s6c = "abh-bank-" + secrets.token_hex(3)
+        h.sessions.append(s6c)
+        bank_code = str(secrets.randbelow(90000000) + 10000000)
+        req_b = urllib.request.Request(
+            h.site + "/mail/set",
+            data=json.dumps({"sender": "AcmeBank", "code": bank_code, "kind": "bank"}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json"},
+        )
+        with urllib.request.urlopen(req_b, timeout=10) as r:
+            assert r.status == 200
+        r_b0, o_b0, e_b0, rc_b0 = h.finish(h.cli(s6c, "open", "--session", s6c, h.site + "/mail?page=live-bmail", "--wait"))
+        assert rc_b0 == 0 and r_b0.get("tabId"), (rc_b0, r_b0)
+        mail_tab_id = r_b0["tabId"]
+        r_b1, o_b1, e_b1, rc_b1 = h.finish(h.cli(s6c, "open", "--session", s6c, h.site + "/login/otp?page=live-botp", "--new-tab", "--wait"))
+        assert rc_b1 == 0, (rc_b1, r_b1)
+        r_bo, o_bo, e_bo, rc_bo = h.finish(h.cli(
+            s6c, "otp", "--session", s6c, "--sender", "AcmeBank",
+            "--from-tab", mail_tab_id, "--wait", "5", "--submit", "--snapshot-i", "--no-fallback-handoff",
+        ))
+        cli_outputs.extend([o_b0, e_b0, o_b1, e_b1, o_bo, e_bo])
+        assert rc_bo == 0 and r_bo["status"] == "filled" and r_bo.get("source") == "mail_tab", (rc_bo, r_bo)
+        assert r_bo.get("submitted") is True and "Signed in" in (r_bo.get("headings") or []), r_bo
+        assert isinstance(r_bo.get("snapshot"), str), r_bo
+        ev_b = h.wait_event("live-botp", "success")
+        assert ev_b is not None and ev_b["data"].get("value") == bank_code, ev_b
+        passed.append("otp:8digit-bank+from-tab-id+snapshot")
+
         # 7. Cohesive `login --submit` post-submit SPA state reporting
         s7 = "abh-spa-" + secrets.token_hex(3)
         h.sessions.append(s7)
@@ -327,6 +356,37 @@ def main():
         assert "App Dashboard" in (r_ck.get("headings") or []) and "View Inbox" in (r_ck.get("buttons") or []), r_ck
         passed.append("click:delayed-redirect+shadow-hydration")
 
+        # 7e. Pseudo-element (::after) click fallback + error detail propagation + --snapshot-i
+        s7e = h.new_session(h.site + "/verify/pseudo-after?page=live-pseudo")
+        ref_hit = h.ref_for(s7e, "Agree and Continue", role="button")
+        r_ps, o_ps, e_ps, rc_ps = h.finish(h.cli(s7e, "click", "--session", s7e, ref_hit, "--snapshot-i", "--timeout", "8"))
+        cli_outputs.extend([o_ps, e_ps])
+        assert rc_ps == 0 and r_ps["status"] == "clicked" and "Pseudo Clicked" in (r_ps.get("headings") or []), (rc_ps, r_ps)
+        assert "Confirmed" in (r_ps.get("snapshot") or ""), r_ps
+        assert h.wait_event("live-pseudo", "success") is not None
+        r_bad, o_bad, e_bad, rc_bad = h.finish(h.cli(s7e, "click", "--session", s7e, "#no-such-element-xyz", "--timeout", "3"))
+        assert rc_bad != 0 and r_bad.get("error") == "agent_browser_failed:click" and r_bad.get("detail"), (rc_bad, r_bad)
+        passed.append("click:pseudo-after-fallback+error-detail")
+
+        # 7f. Labeled tab + custom viewport + --wait-text on busy SPA shell + wait --until-change
+        s7f = "abh-spa-shell-" + secrets.token_hex(3)
+        h.sessions.append(s7f)
+        r_sh, o_sh, e_sh, rc_sh = h.finish(h.cli(
+            s7f, "open", "--session", s7f, h.site + "/login/delayed-spa-shell?page=live-shell&push=1",
+            "--new-tab", "--label", "console", "--viewport", "1024x768",
+            "--wait-text", "Plans Loaded", "--snapshot-i", "--timeout", "10",
+        ))
+        cli_outputs.extend([o_sh, e_sh])
+        assert rc_sh == 0 and r_sh["status"] == "open" and r_sh.get("tabId") and r_sh.get("label") == "console", (rc_sh, r_sh)
+        assert r_sh.get("viewport") == [1024, 768] and "Upgrade Plan" in (r_sh.get("snapshot") or ""), r_sh
+        r_wt, o_wt, e_wt, rc_wt = h.finish(h.cli(
+            s7f, "wait", "--session", s7f, "--until-change", "--snapshot-i", "--timeout", "8",
+        ))
+        cli_outputs.extend([o_wt, e_wt])
+        assert rc_wt == 0 and r_wt["status"] == "ready" and "Push Approved" in (r_wt.get("headings") or []), (rc_wt, r_wt)
+        assert not r_wt.get("timed_out"), r_wt
+        passed.append("open:label+viewport+wait-text+until-change")
+
         # 8. Persistent agent profile: state survives across sessions, lock refuses concurrent session, --ephemeral clones agent profile
         p_dir = h.root / "persistent-agent"
         p_cfg = h.root / "persistent-cfg.json"
@@ -386,7 +446,7 @@ def main():
         passed.append("profile:persistent+lock-guard+ephemeral")
 
         # Secret hygiene check
-        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user]
+        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, bank_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user]
         for text in cli_outputs:
             for s in secrets_list:
                 assert s not in text, "secret leaked in CLI output"

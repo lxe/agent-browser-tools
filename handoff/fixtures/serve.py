@@ -212,6 +212,23 @@ setTimeout(() => {
   mount.innerHTML = '<c-app-shell></c-app-shell>';
   rec('hydrated', {ok: true});
 }, 600);""", pid)
+    if kind == "delayed-spa-shell":
+        # Immediate sidebar nav chrome (>60 chars + button) followed by delayed main content
+        # and an optional asynchronous approval state change.
+        return page("Console", "<nav><button id=menu>Toggle sidebar navigation</button>"
+                    "<span>Account overview navigation settings billing terms privacy</span></nav>"
+                    "<main id=main><div role=progressbar aria-busy=true>Loading...</div></main>", r"""
+setTimeout(() => {
+  main.innerHTML = '<h1>Plans Loaded</h1><button id=upgrade>Upgrade Plan</button>';
+  rec('plans_loaded', {ok: true});
+}, 800);
+if (new URLSearchParams(location.search).get('push') === '1') {
+  setTimeout(() => {
+    document.title = 'Approved';
+    main.innerHTML = '<h1>Push Approved</h1><p>Identity confirmed on mobile device.</p>';
+    rec('push_approved', {ok: true});
+  }, 2200);
+}""", pid)
     raise web.HTTPNotFound()
 
 
@@ -219,6 +236,7 @@ async def mail_set(request):
     data = await request.json()
     MAIL_BOX["sender"] = "".join(c for c in str(data.get("sender", "Example")) if c.isalnum() or c in " .-_")[:40] or "Example"
     MAIL_BOX["code"] = "".join(c for c in str(data.get("code", "")) if c.isalnum())[:12]
+    MAIL_BOX["kind"] = str(data.get("kind", "default"))[:20]
     return web.json_response({"ok": True})
 
 
@@ -226,10 +244,15 @@ async def mail_page(request):
     pid = request.query.get("page", "mail")
     sender = "".join(c for c in request.query.get("sender", MAIL_BOX["sender"]) if c.isalnum() or c in " .-_")[:40] or "Example"
     code = "".join(c for c in request.query.get("code", MAIL_BOX["code"]) if c.isalnum())[:12]
+    kind = request.query.get("kind", MAIL_BOX.get("kind", "default"))
+    if kind == "bank":
+        line = "<p>Use this temporary identification code: <strong>" + html.escape(code) + "</strong></p>"
+    else:
+        line = "<p>Your verification code is: <strong>" + html.escape(code) + "</strong></p>"
     body = ("<main><h1>Inbox</h1><article data-otp-body>"
             "<p>From: " + html.escape(sender) + " Notifications</p>"
             "<p>Use this one-time verification code to finish signing in:</p>"
-            "<p>Your verification code is: <strong>" + html.escape(code) + "</strong></p>"
+            + line +
             "</article></main>")
     return page("Inbox - Mail", body, "", pid)
 
@@ -301,6 +324,17 @@ box.addEventListener('click', e => {
   if (!moved) { moved = true; box.style.left = '520px'; box.style.top = '320px'; box.textContent = 'Again';
     rec('moved', {x: e.clientX, y: e.clientY}); return; }
   rec('success', {widget: 'moving', x: e.clientX, y: e.clientY}); });""", pid)
+    if kind == "pseudo-after":
+        # Reproduces elements with an enlarged ::after hit box (upstream agent-browser#2818).
+        return page("Pseudo After",
+                    "<style>.hit{position:relative;display:inline-block;padding:12px 18px;background:#26a;color:#fff;border:0;border-radius:6px}"
+                    ".hit::after{content:'';position:absolute;inset:-8px -12px}</style>"
+                    "<h1>Confirm Action</h1><button id=hit class=hit type=button>Agree and Continue</button>", """
+hit.addEventListener('click', () => {
+  rec('success', {widget: 'pseudo-after'});
+  document.querySelector('h1').textContent = 'Pseudo Clicked';
+  hit.textContent = 'Confirmed';
+});""", pid)
     raise web.HTTPNotFound()
 
 

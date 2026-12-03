@@ -57,28 +57,35 @@ FOCUS_PROBE = r"""(() => {
   return {origin: window.origin, ok: true, reason: '', depth, maxLength: el.maxLength};
 })()"""
 
-MAIL_EXTRACT_JS = r"""((sender, allowClick, maxAgeMs) => {
-  const s = (sender || '').toLowerCase();
+MAIL_EXTRACT_JS = r"""((sender, allowClick, maxAgeMs, skipNav) => {
+  const s = (sender || '').toLowerCase().trim();
   const cutoff = Date.now() - (maxAgeMs || 300000);
   const parseDateTitle = (el) => {
     if (!el) return null;
     const raw = (el.getAttribute('title') || el.getAttribute('aria-label') || '').trim();
     if (!raw) return null;
-    const ms = Date.parse(raw.replace(/\u202f/g, ' '));
+    const norm = raw.replace(/[\u00a0\u202f]/g, ' ').replace(/\s+at\s+/i, ', ');
+    const ms = Date.parse(norm);
     return Number.isFinite(ms) ? ms : null;
+  };
+  const normHash = (h) => {
+    try { return decodeURIComponent(String(h || '').replace(/\+/g, ' ')).toLowerCase().trim(); }
+    catch (e) { return String(h || '').replace(/\+/g, ' ').toLowerCase().trim(); }
   };
   const extractCode = (text) => {
     if (!text) return null;
-    const clean = text.replace(/\u00a0/g, ' ');
-    const labeledNum = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is)\s*[:#-]?\s*\n?\s*(\d{4,8})\b/i);
+    const clean = text.replace(/[\u00a0\u202f]/g, ' ');
+    const labeledNum = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|identification\s*code|temporary\s*(?:identification\s*)?code|sign[- ]?in\s*code|log[- ]?in\s*code|auth(?:entication)?\s*code|access\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is|enter\s+(?:this\s+)?code)\s*[:#-]?\s*\n?\s*(\d{4,8})\b/i);
     if (labeledNum) return labeledNum[1];
     const lineCode = clean.match(/^\s*(\d{6,8})\s*$/m);
     if (lineCode) return lineCode[1];
-    if (/(?:verif|code|otp|passcode|security|sign\s*in|log\s*in)/i.test(clean)) {
+    if (/(?:verif|code|otp|passcode|security|identification|sign\s*in|log\s*in|one[- ]time)/i.test(clean)) {
       const six = clean.match(/\b(\d{6})\b/);
       if (six) return six[1];
+      const longNum = clean.match(/\b(\d{7,8})\b/);
+      if (longNum) return longNum[1];
     }
-    const labeledAlpha = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is)\s*[:#-]?\s*\n?\s*([A-Z0-9]{4,8})\b/i);
+    const labeledAlpha = clean.match(/(?:verification\s*code|one[- ]time\s*(?:pass)?code|security\s*code|identification\s*code|passcode|otp|confirmation\s*code|your\s+code\s+is|code\s+is)\s*[:#-]?\s*\n?\s*([A-Z0-9]{4,8})\b/i);
     if (labeledAlpha && /\d/.test(labeledAlpha[1])) return labeledAlpha[1];
     return null;
   };
@@ -101,12 +108,20 @@ MAIL_EXTRACT_JS = r"""((sender, allowClick, maxAgeMs) => {
       if (code) return { state: 'found', code };
     }
   }
+  const hash = location.hash || '';
+  const inThreadView = /^#search\/[^/]+\/[^/]+/.test(hash)
+    || /^#(inbox|all|sent|starred|snoozed|imp|label\/[^/]+)\/[^/]+/.test(hash);
+  if (skipNav && inThreadView) {
+    return { state: 'loading_thread' };
+  }
   const rows = [...document.querySelectorAll('tr.zA')];
   for (const row of rows.slice(0, 12)) {
     const txt = (row.innerText || '').toLowerCase();
     if (s && !txt.includes(s)) continue;
-    if (!/(verif|code|otp|passcode|security|confirm|sign.?in|one.?time)/.test(txt)) continue;
-    const dateEl = row.querySelector('td.xW span[title], span[title]');
+    if (!/(verif|code|otp|passcode|security|confirm|sign.?in|log.?in|one.?time|identif|2fa|mfa)/.test(txt)) continue;
+    const dateEl = row.querySelector('td.xW span[title]')
+      || row.querySelector('td.xW [aria-label]')
+      || row.querySelector('span[title]');
     const rowMs = parseDateTitle(dateEl);
     let isFresh;
     if (rowMs !== null) {
@@ -119,14 +134,21 @@ MAIL_EXTRACT_JS = r"""((sender, allowClick, maxAgeMs) => {
     const snippetCode = extractCode(row.innerText || '');
     if (snippetCode) return { state: 'found', code: snippetCode };
   }
+  if (skipNav) {
+    return { state: 'loading_thread' };
+  }
   const wantHash = '#search/' + encodeURIComponent((sender || 'verification') + ' newer_than:1d');
   if (allowClick) {
-    if (location.hash !== wantHash) {
+    if (normHash(hash) !== normHash(wantHash)) {
       location.hash = wantHash;
       return { state: 'searching' };
     }
-    const refresh = document.querySelector('[aria-label="Refresh"], [data-tooltip="Refresh"]');
-    if (refresh) refresh.click();
+    const now = Date.now();
+    if (!window.__abOtpRefreshAt || now - window.__abOtpRefreshAt >= 4000) {
+      window.__abOtpRefreshAt = now;
+      const refresh = document.querySelector('[aria-label="Refresh"], [data-tooltip="Refresh"]');
+      if (refresh) refresh.click();
+    }
   }
   return { state: 'none' };
 })"""
@@ -504,30 +526,43 @@ async def cdp_email_otp(
     sender, target, label="Verification Code", wait_seconds=20, allow_http_loopback=False,
     max_age_ms=300000,
 ):
-    """Read a fresh verification code from a background mail tab and fill the login tab over CDP."""
+    """Read a fresh verification code from one or more background mail tabs and fill the login tab over CDP."""
     async with Cdp(cdp_url, active_target_id) as active_cdp:
         tree = await active_cdp.call("Page.getFrameTree")
         live_url = tree.get("frameTree", {}).get("frame", {}).get("url", "")
         if origin_of(live_url, allow_http_loopback) != pinned_origin:
             return {"status": "origin_changed", "detail": "target", "fields": []}
 
-    expr = f"{MAIL_EXTRACT_JS}({json.dumps(sender or '')}, true, {int(max_age_ms)})"
-    deadline = time.monotonic() + max(1, min(60, int(wait_seconds)))
+    mail_ids = [mail_target_id] if isinstance(mail_target_id, str) else [m for m in (mail_target_id or []) if m]
+    if not mail_ids:
+        return {"status": "no_mail_tab", "fields": []}
+
+    deadline = time.monotonic() + max(1, min(90, int(wait_seconds)))
     code = None
-    async with Cdp(cdp_url, mail_target_id) as mail_cdp:
-        while True:
+    opened_at = {}
+    while True:
+        now = time.monotonic()
+        for mid in mail_ids:
+            skip_nav = (mid in opened_at) and ((now - opened_at[mid]) < 6.0)
+            expr = f"{MAIL_EXTRACT_JS}({json.dumps(sender or '')}, true, {int(max_age_ms)}, {'true' if skip_nav else 'false'})"
+            val = None
             try:
-                val = await mail_cdp.evaluate(expr)
-            except CdpError:
+                async with Cdp(cdp_url, mid) as mail_cdp:
+                    val = await mail_cdp.evaluate(expr)
+            except (CdpError, OSError, aiohttp.ClientError, asyncio.TimeoutError):
                 val = None
-            if isinstance(val, dict) and val.get("state") == "found":
-                cand = str(val.get("code") or "").strip()
-                if 4 <= len(cand) <= 12 and not any(ord(c) < 32 or ord(c) == 127 for c in cand):
-                    code = cand
-                    break
-            if time.monotonic() >= deadline:
-                break
-            await asyncio.sleep(1.2)
+            if isinstance(val, dict):
+                st = val.get("state")
+                if st == "opened":
+                    opened_at[mid] = time.monotonic()
+                elif st == "found":
+                    cand = str(val.get("code") or "").strip()
+                    if 4 <= len(cand) <= 12 and not any(ord(c) < 32 or ord(c) == 127 for c in cand):
+                        code = cand
+                        break
+        if code or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(1.0)
 
     if not code:
         return {"status": "not_found", "fields": []}

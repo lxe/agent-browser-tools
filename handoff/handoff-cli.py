@@ -35,7 +35,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 def _load_cdp_bridge():
@@ -200,7 +200,12 @@ PAGE_STATE_JS = r"""(() => {
   const vis = el => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
-    return r.width > 4 && r.height > 4;
+    if (r.width <= 4 || r.height <= 4) return false;
+    try {
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0) return false;
+    } catch (e) {}
+    return true;
   };
   const collectDeep = (root, selector) => {
     const out = [];
@@ -219,8 +224,9 @@ PAGE_STATE_JS = r"""(() => {
     try { if (fr.contentDocument && fr.contentDocument.defaultView.origin === window.origin) docs.push(fr.contentDocument); }
     catch (e) {}
   }
-  const headings = [], buttons = [], errors = [];
-  let hasPw = false, hasOtp = false;
+  const headings = [], buttons = [], errors = [], accountHints = [];
+  let hasPw = false, hasOtp = false, busy = false, elemCount = 0;
+  const emailHintRe = /(?:[a-zA-Z0-9._%+-]+|\*{2,}[a-zA-Z0-9._%+-]*)@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
   for (const doc of docs) {
     for (const h of collectDeep(doc, 'h1,h2,h3')) {
       if (!vis(h)) continue;
@@ -232,10 +238,19 @@ PAGE_STATE_JS = r"""(() => {
       const t = (b.tagName === 'INPUT' ? b.value : b.textContent).replace(/\s+/g, ' ').trim();
       if (t && !buttons.includes(t) && buttons.length < 5) buttons.push(t.slice(0, 60));
     }
+    for (const el of collectDeep(doc, 'button, a[href], input, select, textarea, [role=button], [role=link]')) {
+      if (vis(el)) elemCount++;
+    }
+    for (const bEl of collectDeep(doc, '[aria-busy="true"], [role="progressbar"]')) {
+      if (vis(bEl)) { busy = true; break; }
+    }
     for (const inp of collectDeep(doc, 'input')) {
-      if (!vis(inp) || inp.disabled) continue;
+      if (!inp || inp.disabled) continue;
+      const r = inp.getBoundingClientRect();
+      if (r.width <= 4 || r.height <= 4) continue;
       const type = (inp.type || 'text').toLowerCase();
       const ac = (inp.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac !== 'one-time-code' && !vis(inp)) continue;
       const hint = (type + ' ' + ac + ' ' + (inp.name || '') + ' ' + (inp.id || '') + ' ' + (inp.getAttribute('aria-label') || '')).toLowerCase();
       if (type === 'password') hasPw = true;
       if (ac === 'one-time-code' || /\b(otp|code|passcode|2fa|mfa|pin)\b/.test(hint)) hasOtp = true;
@@ -245,9 +260,18 @@ PAGE_STATE_JS = r"""(() => {
       const t = err.textContent.replace(/\s+/g, ' ').trim();
       if (t && t.length < 180 && !errors.includes(t)) errors.push(t);
     }
+    const docText = (doc.body?.innerText || '').slice(0, 4000);
+    for (const m of docText.matchAll(emailHintRe)) {
+      const h = m[0].toLowerCase();
+      if (!accountHints.includes(h) && accountHints.length < 3) accountHints.push(h);
+    }
   }
-  const bodyLen = (document.body?.innerText || '').trim().length;
+  const bodyText = (document.body?.innerText || '').trim();
+  const bodyLen = bodyText.length;
   const shadowLen = headings.join(' ').length + buttons.join(' ').length;
+  if (!busy && bodyLen > 0 && bodyLen < 120 && shadowLen < 20 && /^(loading|please wait|redirecting|signing in)\b/i.test(bodyText)) {
+    busy = true;
+  }
   return {
     url: location.href,
     title: document.title,
@@ -257,8 +281,58 @@ PAGE_STATE_JS = r"""(() => {
     hasOtpInput: hasOtp,
     error: errors[0] || null,
     textLen: Math.max(bodyLen, shadowLen),
+    elemCount,
+    busy,
+    accountHints,
   };
 })()"""
+
+PAGE_CONTAINS_TEXT_JS = r"""((needle) => {
+  const want = (needle || '').toLowerCase();
+  if (!want) return true;
+  const checkNode = (root) => {
+    if (!root) return false;
+    const txt = (root.body ? root.body.innerText : root.textContent) || '';
+    if (txt.toLowerCase().includes(want)) return true;
+    if (!root.querySelectorAll) return false;
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && checkNode(el.shadowRoot)) return true;
+      if (el.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument && el.contentDocument.defaultView.origin === window.origin && checkNode(el.contentDocument)) return true;
+        } catch (e) {}
+      }
+    }
+    return false;
+  };
+  return checkNode(document);
+})"""
+
+PAGE_HAS_SELECTOR_JS = r"""((sel) => {
+  if (!sel) return true;
+  const vis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const findIn = (root) => {
+    if (!root || !root.querySelector) return false;
+    try {
+      const hit = root.querySelector(sel);
+      if (hit && vis(hit)) return true;
+    } catch (e) {}
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot && findIn(el.shadowRoot)) return true;
+      if (el.tagName === 'IFRAME') {
+        try {
+          if (el.contentDocument && el.contentDocument.defaultView.origin === window.origin && findIn(el.contentDocument)) return true;
+        } catch (e) {}
+      }
+    }
+    return false;
+  };
+  return findIn(document);
+})"""
 
 
 def control_socket():
@@ -324,9 +398,24 @@ def ensure_service():
     fail("service_unavailable")
 
 
-def fail(code, status="error", exit_code=1):
-    print(json.dumps({"status": status, "error": code}), flush=True)
+def fail(code, status="error", exit_code=1, detail=None):
+    out = {"status": status, "error": code}
+    if detail:
+        out["detail"] = str(detail)[:240]
+    print(json.dumps(out), flush=True)
     sys.exit(exit_code)
+
+
+def parse_viewport(spec):
+    if not spec:
+        return None
+    m = re.fullmatch(r"\s*(\d{3,4})\s*[xX,]\s*(\d{3,4})\s*", str(spec))
+    if not m:
+        raise argparse.ArgumentTypeError("viewport must be WxH, for example 1280x800")
+    w, h = int(m.group(1)), int(m.group(2))
+    if not (240 <= w <= 3840 and 240 <= h <= 3840):
+        raise argparse.ArgumentTypeError("viewport dimensions out of range (240..3840)")
+    return (str(w), str(h))
 
 
 class Browser:
@@ -334,24 +423,29 @@ class Browser:
         self.session = session
         self.ab_args = ab_args
         self.binary = os.environ.get("AGENT_BROWSER_HANDOFF_BIN", "agent-browser")
+        self.last_error = ""
 
     def run(self, *command, session=True, check=True, allow_launch=False, timeout=60):
+        self.last_error = ""
         argv = [self.binary, *self.ab_args] + (["--session", self.session] if session else []) + ["--json", *command]
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            self.last_error = type(exc).__name__
             if check:
-                fail("agent_browser_unavailable:" + command[0])
+                fail("agent_browser_unavailable:" + command[0], detail=self.last_error)
             return None
         try:
             result = json.loads(proc.stdout or "{}")
         except ValueError:
+            self.last_error = (proc.stderr or proc.stdout or "").strip()[:240]
             if check:
-                fail("agent_browser_bad_output:" + command[0])
+                fail("agent_browser_bad_output:" + command[0], detail=self.last_error or None)
             return None
         if not result.get("success", False):
+            self.last_error = str(result.get("error") or proc.stderr or "").strip()[:240]
             if check:
-                fail("agent_browser_failed:" + command[0])
+                fail("agent_browser_failed:" + command[0], detail=self.last_error or None)
             return None
         data = result.get("data") or {}
         lifecycle = data.get("lifecycle") or {}
@@ -376,18 +470,29 @@ class Browser:
             fail("browser_not_connected")
         return status
 
-    def ensure_viewport(self, mobile):
+    def ensure_viewport(self, mobile, viewport=None):
+        if viewport:
+            self.run("set", "viewport", str(viewport[0]), str(viewport[1]), check=False)
+            return [int(viewport[0]), int(viewport[1])]
         if mobile:
             self.run("set", "viewport", *MOBILE_VIEWPORT, check=False)
+            return list(map(int, MOBILE_VIEWPORT))
+        return None
 
     def tabs(self):
         return (self.run("tab", "list", check=False) or {}).get("tabs") or []
 
-    def active_target(self):
+    def active_tab(self):
         active = [t for t in self.tabs() if t.get("active") and t.get("type", "page") == "page"]
-        if len(active) != 1 or not isinstance(active[0].get("targetId"), str):
+        if len(active) != 1:
             return None
-        return active[0]["targetId"]
+        return active[0]
+
+    def active_target(self):
+        tab = self.active_tab()
+        if not tab or not isinstance(tab.get("targetId"), str):
+            return None
+        return tab["targetId"]
 
     def cdp_url(self):
         url = (self.run("get", "cdp-url", check=False) or {}).get("cdpUrl")
@@ -401,20 +506,109 @@ class Browser:
         if res is None:
             raise RuntimeError("focus_failed")
 
+    def smart_click(self, target, check=False):
+        """Click target, falling back to a trusted center-box click on upstream ::before/::after hit-test bugs."""
+        if self.run("click", target, check=False) is not None:
+            return True
+        err = self.last_error
+        if re.search(r"is covered by <::(before|after)>", err or ""):
+            self.run("scrollintoview", target, check=False)
+            box = self.run("get", "box", target, check=False)
+            if isinstance(box, dict):
+                try:
+                    x = float(box["x"])
+                    y = float(box["y"])
+                    w = float(box["width"])
+                    h = float(box["height"])
+                except (KeyError, TypeError, ValueError):
+                    w = h = 0.0
+                if w > 0 and h > 0:
+                    cx = f"{x + w / 2.0:.1f}"
+                    cy = f"{y + h / 2.0:.1f}"
+                    if (
+                        self.run("mouse", "move", cx, cy, check=False) is not None
+                        and self.run("mouse", "down", check=False) is not None
+                        and self.run("mouse", "up", check=False) is not None
+                    ):
+                        return True
+        if check:
+            fail("agent_browser_failed:click", detail=err or self.last_error or None)
+        return False
+
+    def snapshot_text(self, interactive=True):
+        args = ("snapshot", "-i") if interactive else ("snapshot",)
+        snap = self.run(*args, check=False) or {}
+        return snap.get("snapshot") or ""
+
+    def has_text(self, text):
+        if not text:
+            return True
+        expr = f"{PAGE_CONTAINS_TEXT_JS}({json.dumps(text)})"
+        return bool((self.run("eval", expr, check=False) or {}).get("result"))
+
+    def has_selector(self, selector):
+        if not selector:
+            return True
+        expr = f"{PAGE_HAS_SELECTOR_JS}({json.dumps(selector)})"
+        return bool((self.run("eval", expr, check=False) or {}).get("result"))
+
     def page_state(self):
         return (self.run("eval", PAGE_STATE_JS, check=False) or {}).get("result") or {}
 
-    def wait_interactive(self, timeout=12):
+    def wait_interactive(self, timeout=12, wait_text="", wait_selector=""):
         deadline = time.monotonic() + max(1, timeout)
         state = {}
+        first_ready_at = None
+        prev_sig = None
+        stable_since = None
         while time.monotonic() < deadline:
             state = self.page_state()
-            if state.get("textLen", 0) > 40 and (state.get("headings") or state.get("buttons") or state.get("hasPasswordInput") or state.get("hasOtpInput")):
-                return state
-            time.sleep(0.4)
-        return state
+            busy = bool(state.get("busy"))
+            if wait_text or wait_selector:
+                text_ok = self.has_text(wait_text) if wait_text else True
+                sel_ok = self.has_selector(wait_selector) if wait_selector else True
+                if text_ok and sel_ok and not busy:
+                    return state, False
+                time.sleep(0.35)
+                continue
+            has_ui = bool(
+                state.get("textLen", 0) > 40
+                and (
+                    state.get("headings")
+                    or state.get("buttons")
+                    or state.get("hasPasswordInput")
+                    or state.get("hasOtpInput")
+                )
+                and not busy
+            )
+            if has_ui:
+                now = time.monotonic()
+                if first_ready_at is None:
+                    first_ready_at = now
+                cur_sig = (state.get("url"), state.get("textLen", 0), state.get("elemCount", 0))
+                if (
+                    prev_sig is not None
+                    and cur_sig[0] == prev_sig[0]
+                    and abs(cur_sig[1] - prev_sig[1]) <= 16
+                    and cur_sig[2] == prev_sig[2]
+                ):
+                    if stable_since is None:
+                        stable_since = now
+                    if now - stable_since >= 0.4:
+                        return state, False
+                else:
+                    stable_since = now
+                prev_sig = cur_sig
+                # Cap stabilization delay so live ticking pages don't stall until deadline.
+                if now - first_ready_at >= 2.5:
+                    return state, False
+            else:
+                prev_sig = None
+                stable_since = None
+            time.sleep(0.35)
+        return state, True
 
-    def wait_post_submit(self, before_state, timeout=10, require_url_change=False):
+    def wait_post_submit(self, before_state, timeout=10, require_url_change=False, wait_text="", wait_selector=""):
         before_url = before_state.get("url")
         before_sig = (
             before_url,
@@ -427,9 +621,17 @@ class Browser:
         last = {}
         changed_at = None
         while time.monotonic() < deadline:
-            time.sleep(0.45)
+            time.sleep(0.4)
             self.run("frame", "main", check=False)
             last = self.page_state()
+            busy = bool(last.get("busy"))
+            if wait_text or wait_selector:
+                text_ok = self.has_text(wait_text) if wait_text else True
+                sel_ok = self.has_selector(wait_selector) if wait_selector else True
+                url_ok = (not require_url_change) or (bool(last.get("url")) and last.get("url") != before_url)
+                if url_ok and text_ok and sel_ok and not busy:
+                    return last, False
+                continue
             sig = (
                 last.get("url"),
                 last.get("title"),
@@ -445,14 +647,14 @@ class Browser:
                 or last.get("hasOtpInput")
                 or last.get("error")
             )
-            if url_ok and sig != before_sig and has_ui and last.get("textLen", 0) > 20:
+            if url_ok and sig != before_sig and has_ui and not busy and last.get("textLen", 0) > 20:
                 if changed_at is None:
                     changed_at = time.monotonic()
-                elif time.monotonic() - changed_at >= 0.7:
-                    return last
-            elif not has_ui:
+                elif time.monotonic() - changed_at >= 0.6:
+                    return last, False
+            elif not has_ui or busy:
                 changed_at = None
-        return last
+        return last, True
 
 
 def forwarded_env():
@@ -620,7 +822,7 @@ def verify_fields_resolvable(browser, fields):
             fail("field_unresolvable:" + f["label"])
 
 
-def find_vault_entry(url):
+def find_vault_meta(url):
     """Query local agent-browser-credentials --find (exact origin first, then same-site)."""
     if not url.startswith("https://"):
         return None
@@ -636,17 +838,113 @@ def find_vault_entry(url):
         return None
     exact = data.get("entries") or []
     if exact:
-        return exact[0].get("name")
+        return exact[0]
     same_site = data.get("same_site") or []
     if len(same_site) == 1:
-        return same_site[0].get("name")
+        return same_site[0]
     return None
 
 
-def attach_post_submit(result, state):
+def find_vault_entry(url):
+    meta = find_vault_meta(url)
+    return meta.get("name") if isinstance(meta, dict) else None
+
+
+def resolve_tab_spec(tabs, spec, exclude_target_id=None):
+    """Resolve a tab reference given as t<N>, label, CDP targetId, or 0-based index."""
+    if spec is None:
+        return None
+    raw = str(spec).strip()
+    if not raw:
+        return None
+    for t in tabs:
+        tid = t.get("targetId")
+        if not tid or tid == exclude_target_id:
+            continue
+        if raw in (t.get("tabId"), t.get("label"), tid):
+            return tid
+    if raw.isdigit():
+        idx = int(raw)
+        if 0 <= idx < len(tabs):
+            tid = tabs[idx].get("targetId")
+            if tid and tid != exclude_target_id:
+                return tid
+    return None
+
+
+def configured_mail_urls():
+    p = config_path()
+    if p.is_file():
+        try:
+            raw = json.loads(p.read_text())
+            urls = raw.get("mail_urls")
+            if isinstance(urls, list):
+                clean = [u.strip() for u in urls if isinstance(u, str) and u.strip().startswith("https://")]
+                if clean:
+                    return clean[:4]
+        except Exception:
+            pass
+    return ["https://mail.google.com/"]
+
+
+def gmail_url_for_account(email):
+    return "https://mail.google.com/mail/u/?authuser=" + quote(email.strip(), safe="@._+-")
+
+
+def infer_otp_hints(current_url, page_state, explicit_account=""):
+    """Collect exact email and domain hints for multi-account Gmail selection (never reads inputs)."""
+    emails, domains = [], []
+
+    def add_hint(val):
+        v = (val or "").strip().lower()
+        if "@" not in v:
+            return
+        local, dom = v.rsplit("@", 1)
+        if dom and "." in dom and dom not in domains:
+            domains.append(dom)
+        if local and "*" not in local and not local.startswith("•") and v not in emails:
+            emails.append(v)
+
+    if explicit_account:
+        add_hint(explicit_account)
+    meta = find_vault_meta(current_url)
+    if isinstance(meta, dict):
+        add_hint(meta.get("username") or "")
+    for h in (page_state or {}).get("accountHints") or []:
+        add_hint(h)
+    return emails, domains
+
+
+def attach_post_submit(result, state, timed_out=False):
     for key in ("url", "title", "headings", "buttons", "hasPasswordInput", "hasOtpInput", "error"):
         if key in state:
             result[key] = state[key]
+    if timed_out:
+        result["timed_out"] = True
+
+
+def attach_snapshot(out, browser, args):
+    if getattr(args, "snapshot_i", False):
+        out["snapshot"] = browser.snapshot_text(interactive=True)
+    elif getattr(args, "snapshot", False):
+        out["snapshot"] = browser.snapshot_text(interactive=False)
+
+
+def ensure_active_target(browser, target_id):
+    if target_id and browser.active_target() != target_id:
+        browser.run("tab", target_id, check=False)
+
+
+def detect_otp_target(browser):
+    browser.run("frame", "main", check=False)
+    detected = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
+    if detected.get("frameSelector"):
+        browser.run("frame", detected["frameSelector"])
+    resolved, det_submit = resolve_refs_from_snapshot(
+        browser, detected.get("fields") or [], detected.get("submit")
+    )
+    otp_field = next((f for f in resolved if f["kind"] == "otp"), resolved[0] if len(resolved) == 1 else None)
+    return otp_field, det_submit
 
 
 def _arg_flag_value(args_list, flag):
@@ -916,23 +1214,39 @@ def prepare_launch_profile(args, browser):
 def cmd_open(args, browser):
     ephemeral_profile = prepare_launch_profile(args, browser)
     if args.new_tab:
-        data = browser.run("tab", "new", args.url, allow_launch=True)
+        tab_cmd = ["tab", "new"]
+        if args.label:
+            tab_cmd.extend(["--label", args.label])
+        tab_cmd.append(args.url)
+        data = browser.run(*tab_cmd, allow_launch=True)
     else:
         data = browser.run("open", args.url, allow_launch=True)
-    browser.ensure_viewport(args.mobile)
-    if args.wait:
-        state = browser.wait_interactive(timeout=args.timeout)
+    vp = browser.ensure_viewport(args.mobile, args.viewport)
+    should_wait = bool(args.wait or args.wait_text or args.wait_selector)
+    timed_out = False
+    if should_wait:
+        state, timed_out = browser.wait_interactive(
+            timeout=args.timeout, wait_text=args.wait_text, wait_selector=args.wait_selector
+        )
         url, title = state.get("url") or args.url, state.get("title") or ""
     else:
         url = (data or {}).get("url") or (browser.run("get", "url", check=False) or {}).get("url") or args.url
         title = (data or {}).get("title") or (browser.run("get", "title", check=False) or {}).get("title") or ""
+    active = browser.active_tab() or {}
     out = {
         "status": "open", "session": args.session, "url": url, "title": title,
-        "viewport": list(map(int, MOBILE_VIEWPORT)) if args.mobile else None,
+        "viewport": vp,
     }
+    if active.get("tabId"):
+        out["tabId"] = active["tabId"]
+    if args.label or active.get("label"):
+        out["label"] = args.label or active.get("label")
+    if timed_out:
+        out["timed_out"] = True
     if ephemeral_profile:
         out["ephemeral"] = True
         out["profile"] = ephemeral_profile
+    attach_snapshot(out, browser, args)
     print(json.dumps(out), flush=True)
 
 
@@ -946,21 +1260,36 @@ def cmd_sync_profile(args, ab_args):
 def cmd_wait(args, browser):
     browser.preflight()
     if args.from_url:
-        state = browser.wait_post_submit({"url": args.from_url}, timeout=args.timeout, require_url_change=True)
+        state, timed_out = browser.wait_post_submit(
+            {"url": args.from_url}, timeout=args.timeout, require_url_change=True,
+            wait_text=args.wait_text, wait_selector=args.wait_selector,
+        )
+    elif args.until_change:
+        before = browser.page_state()
+        state, timed_out = browser.wait_post_submit(
+            before, timeout=args.timeout, require_url_change=False,
+            wait_text=args.wait_text, wait_selector=args.wait_selector,
+        )
     else:
-        state = browser.wait_interactive(timeout=args.timeout)
+        state, timed_out = browser.wait_interactive(
+            timeout=args.timeout, wait_text=args.wait_text, wait_selector=args.wait_selector,
+        )
     out = {"status": "ready"}
-    attach_post_submit(out, state)
+    attach_post_submit(out, state, timed_out=timed_out)
+    attach_snapshot(out, browser, args)
     print(json.dumps(out), flush=True)
 
 
 def cmd_click(args, browser):
     browser.preflight()
     before = browser.page_state()
-    browser.run("click", args.target)
-    after = browser.wait_post_submit(before, timeout=args.timeout)
+    browser.smart_click(args.target, check=True)
+    after, timed_out = browser.wait_post_submit(
+        before, timeout=args.timeout, wait_text=args.wait_text, wait_selector=args.wait_selector
+    )
     out = {"status": "clicked", "target": args.target}
-    attach_post_submit(out, after)
+    attach_post_submit(out, after, timed_out=timed_out)
+    attach_snapshot(out, browser, args)
     print(json.dumps(out), flush=True)
 
 
@@ -982,15 +1311,19 @@ def cmd_login(args, browser):
     if args.url:
         prepare_launch_profile(args, browser)
         if args.new_tab:
-            browser.run("tab", "new", args.url, allow_launch=True)
+            tab_cmd = ["tab", "new"]
+            if args.label:
+                tab_cmd.extend(["--label", args.label])
+            tab_cmd.append(args.url)
+            browser.run(*tab_cmd, allow_launch=True)
         else:
             browser.run("open", args.url, allow_launch=True)
-        browser.ensure_viewport(args.mobile)
+        browser.ensure_viewport(args.mobile, args.viewport)
         browser.wait_interactive(timeout=10)
     else:
         browser.preflight()
-        if args.mobile:
-            browser.ensure_viewport(True)
+        if args.viewport or args.mobile:
+            browser.ensure_viewport(args.mobile, args.viewport)
 
     # Disable streaming before inspecting or filling credentials.
     browser.run("stream", "disable", check=False)
@@ -1020,10 +1353,11 @@ def cmd_login(args, browser):
     # Step 1: If browser already autofilled all fields and --submit is set, submit directly.
     if all_prefilled and args.submit and not args.force_handoff:
         btn = args.submit_target or submit_target
-        if btn and browser.run("click", btn, check=False) is not None:
-            after = browser.wait_post_submit(before_state)
+        if btn and browser.smart_click(btn):
+            after, timed_out = browser.wait_post_submit(before_state)
             res = {"status": "autofilled", "fields": [f["label"] for f in fields], "submitted": True}
-            attach_post_submit(res, after)
+            attach_post_submit(res, after, timed_out=timed_out)
+            attach_snapshot(res, browser, args)
             finish(res)
 
     # Step 2: Try the local encrypted vault automatically via protected Shadow-DOM-safe direct CDP fill.
@@ -1051,12 +1385,13 @@ def cmd_login(args, browser):
                     fill_res = None
             if isinstance(fill_res, dict) and fill_res.get("status") == "filled":
                 btn = args.submit_target or submit_target
-                clicked = browser.run("click", btn, check=False) if (args.submit and btn) else None
+                clicked = browser.smart_click(btn) if (args.submit and btn) else False
                 if not args.submit:
                     res = {"status": "vault_login", "entry": vault_entry, "fields": fill_res.get("fields") or [], "submitted": False}
+                    attach_snapshot(res, browser, args)
                     finish(res)
-                if clicked is not None:
-                    after = browser.wait_post_submit(before_state, timeout=9)
+                if clicked:
+                    after, timed_out = browser.wait_post_submit(before_state, timeout=9)
                     progressed = (
                         after.get("url") != before_state.get("url")
                         or not after.get("hasPasswordInput")
@@ -1064,7 +1399,8 @@ def cmd_login(args, browser):
                     ) and not after.get("error")
                     if progressed:
                         res = {"status": "vault_login", "entry": vault_entry, "fields": fill_res.get("fields") or [], "submitted": True}
-                        attach_post_submit(res, after)
+                        attach_post_submit(res, after, timed_out=timed_out)
+                        attach_snapshot(res, browser, args)
                         finish(res)
 
     # Step 3: Fall back to on-demand tailnet human handoff.
@@ -1080,35 +1416,106 @@ def cmd_login(args, browser):
     if result.get("status") == "filled" and args.submit:
         btn = args.submit_target or submit_target
         if btn:
-            clicked = browser.run("click", btn, check=False)
-            result["submitted"] = clicked is not None
-            if clicked is not None:
-                after = browser.wait_post_submit(before_state)
-                attach_post_submit(result, after)
+            clicked = browser.smart_click(btn)
+            result["submitted"] = clicked
+            if clicked:
+                after, timed_out = browser.wait_post_submit(before_state)
+                attach_post_submit(result, after, timed_out=timed_out)
         else:
             result["submitted"] = False
+    attach_snapshot(result, browser, args)
     finish(result)
 
 
 def cmd_otp(args, browser):
     browser.preflight()
     browser.run("stream", "disable", check=False)
+    if cdp_bridge is None:
+        fail("cdp_bridge_unavailable")
+
     before_state = browser.page_state()
     current_url = before_state.get("url") or (browser.run("get", "url").get("url") or "")
     origin = origin_from_url(current_url)
+    allow_loop = is_loopback_http(current_url)
+    active_target_id = browser.active_target()
+    cdp_ws = browser.cdp_url()
+
+    # Select or open background mail tab(s) BEFORE resolving @refs, because stock
+    # agent-browser activates newly created targets when pinTab is off.
+    mail_target_ids = []
+    if active_target_id and cdp_ws:
+        tabs = browser.tabs()
+        if args.from_tab is not None:
+            mid = resolve_tab_spec(tabs, args.from_tab, exclude_target_id=active_target_id)
+            if mid:
+                mail_target_ids = [mid]
+        else:
+            emails, domains = infer_otp_hints(current_url, before_state, args.account)
+            open_mail = []
+            for t in tabs:
+                tid = t.get("targetId")
+                if not tid or tid == active_target_id or t.get("active"):
+                    continue
+                u = t.get("url") or ""
+                if u.startswith("https://mail.google.com/") or (
+                    allow_loop and (u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:")) and "/mail" in u
+                ):
+                    open_mail.append(t)
+
+            def mail_rank(tab):
+                hay = ((tab.get("title") or "") + " " + (tab.get("url") or "")).lower()
+                if any(em in hay for em in emails):
+                    return 0
+                if any(dom in hay for dom in domains):
+                    return 1
+                return 2
+
+            open_mail.sort(key=mail_rank)
+            mail_target_ids = [t["targetId"] for t in open_mail]
+            has_hint_match = bool(open_mail and mail_rank(open_mail[0]) < 2)
+
+            if args.open_gmail and not allow_loop:
+                urls_to_open = []
+                if args.mail_url:
+                    if not any((t.get("url") or "").startswith(args.mail_url) for t in open_mail):
+                        urls_to_open.append(args.mail_url)
+                elif emails and not has_hint_match:
+                    urls_to_open.append(gmail_url_for_account(emails[0]))
+                elif not has_hint_match:
+                    for cu in configured_mail_urls():
+                        if not any((t.get("url") or "").startswith(cu) for t in open_mail):
+                            urls_to_open.append(cu)
+                opened_new = []
+                for mu in urls_to_open:
+                    try:
+                        nid = asyncio.run(cdp_bridge.cdp_open_background_tab(cdp_ws, mu, wait_seconds=8))
+                    except Exception:
+                        nid = None
+                    if nid and nid not in mail_target_ids:
+                        opened_new.append(nid)
+                # Put newly opened hinted/configured account tabs ahead of non-matching tabs.
+                mail_target_ids = opened_new + mail_target_ids
+                if opened_new:
+                    ensure_active_target(browser, active_target_id)
+
+    # Always make sure we are back on the login tab before resolving or validating @refs.
+    ensure_active_target(browser, active_target_id)
 
     target = args.target
     label = args.label
     submit_target = args.submit_target
-    if not target:
-        browser.run("frame", "main", check=False)
-        detected = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
-        if detected.get("frameSelector"):
-            browser.run("frame", detected["frameSelector"])
-        resolved, det_submit = resolve_refs_from_snapshot(
-            browser, detected.get("fields") or [], detected.get("submit")
-        )
-        otp_field = next((f for f in resolved if f["kind"] == "otp"), resolved[0] if len(resolved) == 1 else None)
+    if target:
+        # If an explicit @ref was invalidated by a newly discovered tab, re-detect cleanly.
+        box = browser.run("get", "box", target, check=False)
+        if not isinstance(box, dict) or not box.get("width") or not box.get("height"):
+            otp_field, det_submit = detect_otp_target(browser)
+            if otp_field:
+                target = otp_field["target"]
+                label = label or otp_field["label"]
+                if not submit_target:
+                    submit_target = det_submit
+    else:
+        otp_field, det_submit = detect_otp_target(browser)
         if not otp_field:
             fail("no_otp_field_detected")
         target = otp_field["target"]
@@ -1117,49 +1524,40 @@ def cmd_otp(args, browser):
             submit_target = det_submit
     label = label or "Verification Code"
 
-    # Attempt protected direct-CDP extraction from an open mail tab (zero code exposure).
-    if cdp_bridge is None:
-        fail("cdp_bridge_unavailable")
-    tabs = browser.tabs()
-    active_target_id = browser.active_target()
-    cdp_ws = browser.cdp_url()
-    allow_loop = is_loopback_http(current_url)
-    mail_target_id = None
-    if active_target_id and cdp_ws:
-        if args.from_tab is not None:
-            if 0 <= args.from_tab < len(tabs) and tabs[args.from_tab].get("targetId") != active_target_id:
-                mail_target_id = tabs[args.from_tab].get("targetId")
-        else:
-            for t in tabs:
-                if t.get("targetId") == active_target_id or t.get("active"):
-                    continue
-                u = t.get("url") or ""
-                if u.startswith("https://mail.google.com/") or (
-                    allow_loop and (u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:")) and "/mail" in u
-                ):
-                    mail_target_id = t.get("targetId")
-                    break
-        # Open Gmail in a background CDP target without switching agent-browser's active tab or invalidating @refs.
-        if not mail_target_id and args.from_tab is None and args.open_gmail and not allow_loop:
-            try:
-                mail_target_id = asyncio.run(cdp_bridge.cdp_open_background_tab(cdp_ws, "https://mail.google.com/", wait_seconds=8))
-            except Exception:
-                mail_target_id = None
     if not active_target_id or not cdp_ws:
         result = {"status": "failed", "detail": "cdp_unavailable"}
-    elif not mail_target_id:
+    elif not mail_target_ids:
         result = {"status": "no_mail_tab"}
     else:
+        # Keep background Gmail tabs unthrottled while polling so XHR/thread renders aren't stalled.
+        live_tabs = []
+        for mid in mail_target_ids:
+            if not allow_loop:
+                if browser.run("tab", "keep", "live", mid, check=False) is not None:
+                    live_tabs.append(mid)
         try:
             result = asyncio.run(cdp_bridge.cdp_email_otp(
-                cdp_ws, active_target_id, mail_target_id, browser.async_focus,
+                cdp_ws, active_target_id, mail_target_ids, browser.async_focus,
                 origin, args.sender, target, label=label, wait_seconds=args.wait,
                 allow_http_loopback=allow_loop,
             ))
         except cdp_bridge.CdpError as exc:
             result = {"status": "failed", "detail": exc.code}
+        finally:
+            for mid in live_tabs:
+                browser.run("tab", "keep", "throttled", mid, check=False)
+            ensure_active_target(browser, active_target_id)
 
     if result.get("status") != "filled" and args.fallback_handoff:
+        ensure_active_target(browser, active_target_id)
+        box = browser.run("get", "box", target, check=False)
+        if not isinstance(box, dict) or not box.get("width") or not box.get("height"):
+            otp_field, det_submit = detect_otp_target(browser)
+            if otp_field:
+                target = otp_field["target"]
+                label = label or otp_field["label"]
+                if not submit_target:
+                    submit_target = det_submit
         verify_fields_resolvable(browser, [{"target": target, "label": label}])
         ensure_service()
         rid = create({
@@ -1171,6 +1569,7 @@ def cmd_otp(args, browser):
         result = wait_for(rid)
 
     if result.get("status") == "filled" and args.submit:
+        ensure_active_target(browser, active_target_id)
         # Check if the widget auto-submitted on the last digit (e.g. Clerk input-otp).
         time.sleep(0.4)
         cur = browser.page_state()
@@ -1183,16 +1582,17 @@ def cmd_otp(args, browser):
             result["submitted"] = True
             attach_post_submit(result, cur)
         elif submit_target:
-            clicked = browser.run("click", submit_target, check=False)
-            result["submitted"] = clicked is not None
-            if clicked is not None:
-                after = browser.wait_post_submit(before_state)
-                attach_post_submit(result, after)
+            clicked = browser.smart_click(submit_target)
+            result["submitted"] = clicked
+            if clicked:
+                after, timed_out = browser.wait_post_submit(before_state)
+                attach_post_submit(result, after, timed_out=timed_out)
             else:
                 after = browser.page_state()
                 if before_state.get("hasOtpInput") and not after.get("hasOtpInput"):
                     result["submitted"] = True
                     attach_post_submit(result, after)
+    attach_snapshot(result, browser, args)
     finish(result)
 
 
@@ -1260,8 +1660,18 @@ def cmd_status(args):
     }
     if args.session and args.session in sessions:
         tabs = (browser.run("tab", "list", check=False) or {}).get("tabs") or []
+        out["tab_count"] = len(tabs)
+        if len(tabs) > 8:
+            out["warning"] = "many_open_tabs"
         out["tabs"] = [
-            {"index": idx, "tabId": t.get("tabId"), "active": t.get("active"), "url": t.get("url"), "title": t.get("title")}
+            {
+                "index": idx,
+                "tabId": t.get("tabId"),
+                **({"label": t.get("label")} if t.get("label") else {}),
+                "active": t.get("active"),
+                "url": t.get("url"),
+                "title": t.get("title"),
+            }
             for idx, t in enumerate(tabs)
         ]
     print(json.dumps(out, indent=2), flush=True)
@@ -1278,9 +1688,16 @@ def main():
     op.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     op.add_argument("url")
     op.add_argument("--new-tab", action="store_true", help="Open in a new tab instead of replacing the current tab")
+    op.add_argument("--label", default="", help="Optional tab label when used with --new-tab (e.g. docs, billing)")
     op.add_argument("--mobile", action=argparse.BooleanOptionalAction, default=True,
                     help="Set 430x840 mobile viewport (default: on; pass --no-mobile for desktop)")
-    op.add_argument("--wait", action="store_true", help="Wait until interactive content renders")
+    op.add_argument("--viewport", type=parse_viewport, default=None,
+                    help="Explicit viewport WxH (e.g. 1280x800; overrides --mobile)")
+    op.add_argument("--wait", action="store_true", help="Wait until interactive content renders and stabilizes")
+    op.add_argument("--wait-text", default="", help="Wait until this text appears on the page (implies --wait)")
+    op.add_argument("--wait-selector", default="", help="Wait until this CSS selector is visible (implies --wait)")
+    op.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    op.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     op.add_argument("--ephemeral", action="store_true",
                     help="Clone the persistent agent profile into a temp dir for parallel isolated work (never syncs desktop Helium)")
     op.add_argument("--timeout", type=int, default=12)
@@ -1289,8 +1706,11 @@ def main():
     lg.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     lg.add_argument("--url", default="", help="Optional URL to open before detecting fields")
     lg.add_argument("--new-tab", action="store_true", help="Open --url in a new tab")
+    lg.add_argument("--label", default="", help="Optional tab label when opening --url --new-tab")
     lg.add_argument("--mobile", action=argparse.BooleanOptionalAction, default=True,
                     help="Use 430x840 mobile viewport when opening (default: on)")
+    lg.add_argument("--viewport", type=parse_viewport, default=None,
+                    help="Explicit viewport WxH (e.g. 1280x800; overrides --mobile)")
     lg.add_argument("--ephemeral", action="store_true",
                     help="Clone the persistent agent profile into a temp dir when opening --url")
     lg.add_argument("--field", action="append", type=parse_field, default=[],
@@ -1300,14 +1720,21 @@ def main():
     lg.add_argument("--submit-target", default="", help="Explicit ref/selector for submit button with --submit")
     lg.add_argument("--no-vault", action="store_true", help="Skip automatic encrypted vault lookup")
     lg.add_argument("--force-handoff", action="store_true", help="Skip autofill and vault; always send tailnet link")
+    lg.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    lg.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     lg.add_argument("--timeout", type=int, default=600)
 
     otp = sub.add_parser("otp", help="Extract a fresh email OTP from an open Gmail tab inside the daemon (zero code exposure)")
     otp.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     otp.add_argument("--sender", default="", help="Expected sender/service keyword (e.g. acme, github)")
-    otp.add_argument("--from-tab", type=int, default=None, help="Explicit mail tab index (auto-finds or opens Gmail if omitted)")
+    otp.add_argument("--from-tab", default=None,
+                     help="Explicit mail tab (t<N>, label, CDP targetId, or 0-based index; auto-finds/opens Gmail if omitted)")
+    otp.add_argument("--account", default="",
+                     help="Gmail account email for multi-account authuser selection (auto-inferred from vault/page when possible)")
+    otp.add_argument("--mail-url", default="",
+                     help="Explicit Gmail inbox URL to open if not already open (e.g. https://mail.google.com/mail/u/1/)")
     otp.add_argument("--open-gmail", action=argparse.BooleanOptionalAction, default=True,
-                     help="Auto-open Gmail in a background tab if no mail tab is open yet (default: on)")
+                     help="Auto-open Gmail in a background tab if no matching mail tab is open yet (default: on)")
     otp.add_argument("--target", default="", help="Explicit OTP input ref/selector (auto-detected if omitted)")
     otp.add_argument("--label", default="", help="Label for the OTP field")
     otp.add_argument("--wait", type=int, default=20, help="Seconds to poll mail tab for a fresh code")
@@ -1315,11 +1742,17 @@ def main():
     otp.add_argument("--submit-target", default="", help="Explicit ref/selector for verify button")
     otp.add_argument("--fallback-handoff", action=argparse.BooleanOptionalAction, default=True,
                      help="Fall back to a tailnet handoff link if no code is found (default: on)")
+    otp.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    otp.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     otp.add_argument("--timeout", type=int, default=600)
 
     ck = sub.add_parser("click", help="Click a target and wait for navigation, redirect, or SPA hydration")
     ck.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     ck.add_argument("target", help="Element ref or CSS selector (e.g. @e41)")
+    ck.add_argument("--wait-text", default="", help="Wait until this text appears after clicking")
+    ck.add_argument("--wait-selector", default="", help="Wait until this CSS selector is visible after clicking")
+    ck.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    ck.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     ck.add_argument("--timeout", type=int, default=12)
 
     cred = sub.add_parser("credential", help="Owner types sign-in values into explicit fields on their phone")
@@ -1340,9 +1773,17 @@ def main():
     ver.add_argument("--pad", type=int, default=24)
     ver.add_argument("--timeout", type=int, default=900)
 
-    wt = sub.add_parser("wait", help="Wait for an SPA page or redirect to render interactive content")
+    wt = sub.add_parser("wait", help="Wait for an SPA page, redirect, text, or out-of-band approval change")
     wt.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     wt.add_argument("--from-url", default="", help="Wait until the URL changes away from this URL and UI renders")
+    wt.add_argument("--until-change", action="store_true",
+                    help="Wait until URL, title, headings, or inputs change from current state (e.g. push 2FA approval)")
+    wt.add_argument("--wait-text", "--text", dest="wait_text", default="",
+                    help="Wait until this text appears on the page")
+    wt.add_argument("--wait-selector", "--selector", dest="wait_selector", default="",
+                    help="Wait until this CSS selector is visible")
+    wt.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    wt.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     wt.add_argument("--timeout", type=int, default=15)
 
     sp = sub.add_parser("sync-profile", help="Explicitly sync desktop Helium/Chrome profile into the persistent agent profile (on demand only)")

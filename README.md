@@ -56,36 +56,54 @@ npx --yes skills add lxe/agent-browser-tools -g -a '*' -s agent-browser -y
 
 ### Example `~/.agent-browser/config.json`
 
-Point stock `agent-browser` at your Chromium/Chrome/Helium binary and a dedicated persistent profile directory:
+Point stock `agent-browser` at your Chromium/Chrome/Helium binary, default session `main`, and a dedicated persistent profile directory:
 
 ```json
 {
   "headed": true,
+  "session": "main",
   "executablePath": "/usr/bin/helium-browser",
   "profile": "/home/YOU/.agent-browser/profiles/helium-agent"
+}
+```
+
+For multi-account Gmail OTP extraction, you can also list inbox URLs in `~/.config/agent-browser-handoff/config.json`:
+
+```json
+{
+  "mail_urls": [
+    "https://mail.google.com/mail/u/0/",
+    "https://mail.google.com/mail/u/1/"
+  ]
 }
 ```
 
 ## Usage
 
 ```bash
-# Open a site in the shared persistent session (430x840 mobile viewport by default)
-agent-browser-handoff open https://example.com --new-tab --wait
+# Open a site in a labeled tab, wait for SPA content, and get @refs in one turn
+agent-browser-handoff open https://example.com --new-tab --label work --wait --snapshot-i
+
+# Open a desktop-heavy dashboard at 1280x800 and wait for specific text
+agent-browser-handoff open https://console.example.com --new-tab --viewport 1280x800 --wait-text "Dashboard" --snapshot-i
 
 # Authenticate: autofill -> encrypted vault -> tailnet phone handoff
-agent-browser-handoff login --url https://example.com/login --name example --submit
+agent-browser-handoff login --url https://example.com/login --name example --submit --snapshot-i
 
-# Fill an email verification code from an open/background Gmail tab (zero code exposure)
-agent-browser-handoff otp --sender example --submit
+# Fill an email verification code from an open/background Gmail tab (multi-account aware, zero code exposure)
+agent-browser-handoff otp --sender example --submit --snapshot-i
 
 # Hand off a CAPTCHA, bot check, or interactive 2FA to your phone
 agent-browser-handoff verify
 
-# Click a button/link and wait across slow redirects or SPA/Shadow DOM hydration
-agent-browser-handoff click @e42
+# Click a button/link (including ::before/::after overlays) and wait for hydration + next @refs
+agent-browser-handoff click @e42 --snapshot-i
+
+# Wait for an out-of-band mobile push 2FA approval
+agent-browser-handoff wait --until-change --timeout 300 --snapshot-i
 
 # Check relay health, persistent profile lock state, active sessions, and open tabs
-agent-browser-handoff status
+agent-browser-handoff status --session main
 
 # Manage or CSV-import encrypted credentials locally (prints a private 127.0.0.1 link)
 agent-browser-credentials --manage
