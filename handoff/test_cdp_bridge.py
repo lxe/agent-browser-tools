@@ -62,6 +62,23 @@ class CdpBridgeTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 handoff_cli.parse_viewport(bad)
 
+    def test_vault_save_payload(self):
+        two_fields = [
+            {"target": "@e1", "label": "Email", "kind": "email"},
+            {"target": "@e2", "label": "Password", "kind": "password"},
+        ]
+        pw_only = [{"target": "@e2", "label": "Password", "kind": "password"}]
+        otp_only = [{"target": "@e3", "label": "Code", "kind": "otp"}]
+        self.assertEqual(handoff_cli.vault_save_payload(two_fields, "acct"), ("acct", ""))
+        self.assertEqual(
+            handoff_cli.vault_save_payload(pw_only, "acct", "user@example.com"),
+            ("acct", "user@example.com"),
+        )
+        # Password-only without --username gracefully drops name instead of failing
+        self.assertEqual(handoff_cli.vault_save_payload(pw_only, "acct"), ("", ""))
+        self.assertEqual(handoff_cli.vault_save_payload(otp_only, "acct", "user@example.com"), ("", ""))
+        self.assertEqual(handoff_cli.vault_save_payload(two_fields, ""), ("", ""))
+
 
 if __name__ == "__main__":
     unittest.main()

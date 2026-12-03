@@ -30,25 +30,36 @@ Fast browser CLI (`agent-browser`) paired with the encrypted credential vault (`
   - `agent-browser-handoff open URL --new-tab [--label NAME] --wait [--wait-text TEXT] [--snapshot-i] [--no-mobile | --viewport 1280x800]` opens the URL, waits for SPA content to stabilize, and returns `tabId`, `label`, and interactive `@ref`s in **one command** (use `--label NAME` so you can cleanly close your tab later with `agent-browser tab close NAME`, and pass `--viewport 1280x800` or `--no-mobile` on desktop-heavy dashboards/consoles).
   - Use `agent-browser-handoff click @eN [--wait-text TEXT] [--snapshot-i]` for buttons/links that trigger navigation, SSO redirects, or slow SPA/LWC hydration (automatically works around pseudo-element `::before`/`::after` hit-test errors and returns `"timed_out": true` if the wait expires).
   - **Avoid blind `sleep N` loops:** Use `--wait-text TEXT`, `--wait-selector CSS`, `agent-browser wait --text/--fn/--state hidden`, or `agent-browser-handoff wait --until-change --timeout 300` (e.g., waiting for out-of-band mobile app push 2FA approval).
-  - **Shell timeout/yield guidance:** `agent-browser-handoff` commands wait for page hydration or user input — set shell yield/wait timeouts to at least `15s` for `open`/`click`/`fill`, `30s` for `login`, and `60s+` when waiting on a human handoff link so you don't waste turns polling every 1s.
+  - **Shell timeout/yield guidance:** `agent-browser-handoff` navigation commands wait for page hydration — set shell timeouts to at least `15s` for `open`/`click`/`fill` and `30s` for `login`. **Always pass `--no-wait` on `login`, `credential`, and `verify`** so handoff link creation returns immediately in JSON (`{status: "handoff_ready", id, url}`) — never background handoff commands, never pipe them through `tail`/`head`, and never poll background task output files.
   - Check relay health, active sessions, and open tabs anytime with `agent-browser-handoff status --session main` (warns if >8 stale tabs accumulate).
   - Pass `--auto-connect` on `agent-browser` only when explicitly attaching to a running desktop browser window.
 - **Core CLI reference:** Load full command details when needed with `agent-browser skills get core` (or specialized skills like `electron`, `slack`, `dogfood`).
 
 ## Authentication workflow (Autofill → Vault → Tailnet handoff)
 
+**NEVER ask the user to manually open a desktop browser or run a CLI command to sign in.** Whenever authentication requires human input, immediately mint a phone handoff link with `--no-wait` and send them the link.
+
 Follow this order whenever a requested website requires sign-in:
 
 1. **Reuse existing session state first:** Check whether the persistent session (`main`) is already signed in before attempting login.
-2. **Run the cohesive `login` command directly:** Do **not** run separate `agent-browser-credentials --find` or `login --help` lookups first—one command handles the entire escalation ladder (default `--session main`, `--timeout 600`):
+2. **Multi-step / SSO / passkey sign-in flows (e.g. Google, Apple, Microsoft, Okta):**
+   - If the site uses a multi-step flow with account pickers, passkeys, security prompts, or interactive 2FA, jump straight to full-screen interactive phone handoff:
+     ```bash
+     agent-browser-handoff verify --no-wait
+     ```
+     Share the returned `url` with the user so they can sign in end-to-end on their phone in one step (streaming is automatically disabled by the relay as soon as they tap **Done**). Once they finish, run `agent-browser-handoff await REQUEST_ID --snapshot-i`.
+3. **Standard username/password login — run the cohesive `login` command directly:** Do **not** run separate `agent-browser-credentials --find` or `login --help` lookups first—one command handles the entire escalation ladder (default `--session main`, `--timeout 600`):
    ```bash
-   agent-browser-handoff login [--url https://example.com/login --new-tab --label work] --name ENTRY --submit --snapshot-i
+   agent-browser-handoff login [--url https://example.com/login --new-tab --label work] --name ENTRY --submit --no-wait --snapshot-i
    ```
    - **Step A (Autofill):** Disables streaming, detects standard HTML login inputs and submit buttons across light DOM, open Shadow DOMs, and same-origin iframes (or pass explicit `--field @ref:Label:kind` + `--submit-target @ref` directly from `snapshot -i` on custom forms—explicit `--field` still uses the encrypted vault!), and submits directly if all fields are already browser-autofilled (`--submit`).
    - **Step B (Encrypted vault — Shadow-DOM & iframe safe):** Queries `agent-browser-credentials --find` (matching exact HTTPS origin first, then unambiguous same-site `eTLD+1` subdomains such as `www.example.com` ↔ `auth.example.com`), decrypts in memory and fills the verified `@ref`s over direct local CDP (`Input.insertText` with `Fetch` navigation hold & origin pinning — zero password exposure, works on Shadow DOM & same-origin iframes in <1s), and clicks the submit button. (Pass `--no-vault` or `--force-handoff` to skip.)
-   - **Step C (Tailnet human handoff fallback):** Pre-verifies every target field is focusable before minting a link, starts the sandboxed relay on demand (`agent-browser-handoff.service`, 30s idle auto-shutdown), prints a single-use tailnet link, and inserts submitted values directly over local CDP without passwords ever reaching chat, logs, argv, or activity streams. `--name ENTRY` lets the user toggle **Save to vault** on their phone so future sign-ins succeed automatically in Step B.
-   - With `--submit`, waits until post-submit SPA UI hydrates and returns `{status, url, title, headings, buttons, hasPasswordInput, hasOtpInput, error}` (plus `snapshot` when `--snapshot-i` is passed).
-   - If a tailnet link is printed, share it directly with the user and wait for the command to exit. If `login` ever backgrounds before printing output, check its task log/status before assuming vault login succeeded so a fallback link is never missed.
+   - **Step C (Tailnet human handoff fallback):** Pre-verifies every target field is focusable before minting a link, starts the sandboxed relay on demand (`agent-browser-handoff.service`, 30s idle auto-shutdown), and with `--no-wait` returns `{"status": "handoff_ready", "id": "...", "url": "https://..."}` immediately. Share `url` directly with the user; when they finish, run:
+     ```bash
+     agent-browser-handoff await REQUEST_ID --submit --snapshot-i
+     ```
+   - **Two-step password-only forms (email on step 1, password on step 2):** Pass `--username EMAIL --name ENTRY` on `login` or `credential` to pair the known email with the password field when offering **Save to vault** on the phone (if `--username` is omitted on a password-only page, `--name` is safely skipped instead of failing).
+   - With `--submit`, `login` (and `await --submit`) waits until post-submit SPA UI hydrates and returns `{status, url, title, headings, buttons, hasPasswordInput, hasOtpInput, error}` (plus `snapshot` when `--snapshot-i` is passed).
    - For manual vault queries/management: `agent-browser-credentials --find HTTPS_URL` returns exact (`entries`) and subdomain (`same_site`) metadata without passwords; `agent-browser-credentials --manage` generates a private loopback link for CSV import or vault edits.
 
 ## One-time codes (2FA / OTP) & human verification gates (CAPTCHAs, bot checks)
@@ -60,17 +71,17 @@ Follow this order whenever a requested website requires sign-in:
     printf '%s' "$CODE" | agent-browser-handoff fill @e12 --stdin --submit --snapshot-i
     ```
     (Pass `--submit-target @eN` if the submit button is not a standard `type="submit"` control; plain `agent-browser fill` also works on standard inputs.)
-  - If you do **not** have access to the channel where the code was sent, fall back to phone handoff: `agent-browser-handoff credential --field @e12:"Verification Code":otp` (or `verify`).
+  - If you do **not** have access to the channel where the code was sent, fall back to phone handoff: `agent-browser-handoff credential --no-wait --field @e12:"Verification Code":otp` (or `verify --no-wait`), share the link, and finish with `agent-browser-handoff await REQUEST_ID --submit --snapshot-i`.
   - For out-of-band mobile app push approvals, use `agent-browser-handoff wait --until-change --timeout 300 --snapshot-i`.
 - **CAPTCHAs, anti-bot challenges, approvals, or interactive 2FA:**
   - **Never attempt to solve, click through, classify, or bypass a CAPTCHA or bot gate automatically.**
   - Immediately hand live control to the user over a full-screen mobile browser proxy:
     ```bash
-    agent-browser-handoff verify --session "$SESSION"
+    agent-browser-handoff verify --no-wait
     ```
     - Defaults to `--full` (edge-to-edge mobile page with minimal bottom dock; optionally pass `--ref @eN` or `--selector CSS` to crop to one widget, or `--mobile` to resize to `430×840`).
-    - Starts the relay on demand, enables streaming only while the request is open, and immediately wipes the phone screen and canvas state when the user taps **Done**.
-    - Share the printed tailnet link directly with the user; resume once the command exits with `{"status": "done"}`.
+    - Starts the relay on demand, enables streaming only while the request is open, immediately returns `{status: "handoff_ready", id, url}`, wipes the phone screen when the user taps **Done**, and automatically disables streaming in the browser.
+    - Share the returned `url` directly with the user, then resume with `agent-browser-handoff await REQUEST_ID --snapshot-i` once they are done.
 
 Check relay health, active sessions, and open tabs anytime with `agent-browser-handoff status [--session "$SESSION"]`.
 

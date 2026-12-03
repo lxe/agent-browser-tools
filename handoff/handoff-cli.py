@@ -7,11 +7,12 @@ fill for Shadow DOM / iframe / controlled inputs, and full-screen mobile
 verification proxy):
 
   agent-browser-handoff open [--session main] https://example.com [--new-tab] [--wait] [--ephemeral]
-  agent-browser-handoff login [--session main] [--url URL] [--name ENTRY] [--submit]
+  agent-browser-handoff login [--session main] [--url URL] [--name ENTRY] [--username USER] [--no-wait] [--submit]
   agent-browser-handoff fill [--session main] TARGET --stdin [--submit] [--submit-target @eN]
   agent-browser-handoff click [--session main] TARGET [--timeout 12]
-  agent-browser-handoff verify [--session main] [--ref @e7 | --selector CSS | --full]
-  agent-browser-handoff credential [--session main] --field @e3:Email --field @e5:Password
+  agent-browser-handoff verify [--session main] [--ref @e7 | --selector CSS | --full] [--no-wait]
+  agent-browser-handoff credential [--session main] --field @e3:Email --field @e5:Password [--username USER] [--no-wait]
+  agent-browser-handoff await REQUEST_ID [--session main] [--submit] [--submit-target @eN] [--snapshot-i]
   agent-browser-handoff sync-profile [--from helium:Default] [--to PATH] [--dry-run]
   agent-browser-handoff wait [--session main] [--from-url URL | --until-change] [--timeout 15]
   agent-browser-handoff status [--session main]
@@ -54,7 +55,7 @@ def _load_cdp_bridge():
 
 cdp_bridge = _load_cdp_bridge()
 
-EXIT = {"filled": 0, "done": 0, "vault_login": 0, "autofilled": 0, "cancelled": 2, "expired": 3}
+EXIT = {"filled": 0, "done": 0, "vault_login": 0, "autofilled": 0, "handoff_ready": 0, "cancelled": 2, "expired": 3}
 ENV_SECRET_RE = re.compile(r"PASSWORD|SECRET|TOKEN|KEY|HEADERS|CREDENTIAL")
 MOBILE_VIEWPORT = ("430", "840")
 DEFAULT_SESSION = "main"
@@ -691,7 +692,7 @@ def parse_field(spec):
     return {"target": parts[0], "label": ":".join(parts[1:]), "kind": kind}
 
 
-def wait_for(rid):
+def wait_for(rid, max_wait=0):
     cancelled = {"flag": False}
 
     def on_signal(signum, frame):
@@ -699,10 +700,17 @@ def wait_for(rid):
         raise KeyboardInterrupt
 
     signal.signal(signal.SIGTERM, on_signal)
+    deadline = (time.monotonic() + max_wait) if max_wait and max_wait > 0 else None
     try:
         while True:
+            poll_secs = 25
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return {"status": "pending", "timed_out": True}
+                poll_secs = max(1, min(25, int(rem) + 1))
             try:
-                status, result = control("GET", "/requests/" + rid + "/wait?timeout=25", timeout=40)
+                status, result = control("GET", f"/requests/{rid}/wait?timeout={poll_secs}", timeout=poll_secs + 15)
             except (OSError, http.client.HTTPException, ValueError):
                 return {"status": "error", "error": "service_unavailable"}
             if status != 200:
@@ -717,15 +725,41 @@ def wait_for(rid):
         return {"status": "cancelled", "by": "agent"}
 
 
-def create(payload):
+def create_request(payload):
     try:
         status, result = control("POST", "/requests", payload, timeout=120)
     except (OSError, http.client.HTTPException, ValueError):
         fail("service_unavailable")
     if status != 200 or "url" not in result:
         fail(result.get("error", "create_failed"))
+    return result
+
+
+def create(payload):
+    result = create_request(payload)
     print(result["url"], flush=True)
     return result["id"]
+
+
+def vault_save_payload(fields, name, username=""):
+    """Return (vault_name, vault_username) when vault save is supported, else ('', '')."""
+    if not name:
+        return "", ""
+    passwords = [
+        f for f in fields
+        if (f.get("kind") or "") == "password"
+        or (not f.get("kind") and re.search(r"pass(word|code|phrase)?\b|pin\b", f.get("label", ""), re.I))
+    ]
+    if len(passwords) != 1:
+        return "", ""
+    users = [f for f in fields if f.get("kind") == "username"]
+    if not users:
+        users = [f for f in fields if (f.get("kind") or "") in ("text", "email", "") and f is not passwords[0]]
+    if len(users) == 1:
+        return name, ""
+    if not users and username:
+        return name, username
+    return "", ""
 
 
 def finish(result):
@@ -763,7 +797,7 @@ KIND_REF_RE = {
 
 
 def resolve_refs_from_snapshot(browser, detected_fields, detected_submit):
-    snap = browser.run("snapshot", "-i")
+    snap = browser.run("snapshot", "-i", check=False) or {}
     refs = snap.get("refs") or {}
     used = set()
     resolved = []
@@ -1226,10 +1260,21 @@ def cmd_credential(args, browser):
         fail("invalid_name")
     browser.preflight()
     origin = origin_from_url(browser.run("get", "url").get("url") or "")
-    rid = create({
+    vault_name, vault_username = vault_save_payload(args.field, args.name or "", args.username or "")
+    payload = {
         "kind": "credential", "session": args.session, "fields": args.field, "origin": origin,
-        "name": args.name or "", "timeout": args.timeout, "ab_args": browser.ab_args, "ab_env": forwarded_env(),
-    })
+        "name": vault_name, "timeout": args.timeout, "ab_args": browser.ab_args, "ab_env": forwarded_env(),
+    }
+    if vault_username:
+        payload["vault_username"] = vault_username
+    if args.no_wait:
+        req = create_request(payload)
+        finish({
+            "status": "handoff_ready", "id": req["id"], "url": req["url"],
+            "session": args.session, "fields": [f["label"] for f in args.field],
+            "vault": bool(vault_name),
+        })
+    rid = create(payload)
     finish(wait_for(rid))
 
 
@@ -1255,9 +1300,6 @@ def cmd_login(args, browser):
 
     # Disable streaming before inspecting or filling credentials.
     browser.run("stream", "disable", check=False)
-    before_state = browser.page_state()
-    current_url = before_state.get("url") or (browser.run("get", "url").get("url") or "")
-    origin = origin_from_url(current_url)
 
     submit_target = None
     has_pw_field = False
@@ -1266,18 +1308,32 @@ def cmd_login(args, browser):
         fields = args.field
         has_pw_field = any(f["kind"] == "password" for f in fields)
     else:
-        browser.run("frame", "main", check=False)
-        detected = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
-        if detected.get("frameSelector"):
-            browser.run("frame", detected["frameSelector"])
-        resolved, submit_target = resolve_refs_from_snapshot(
-            browser, detected.get("fields") or [], detected.get("submit")
-        )
+        detect_deadline = time.monotonic() + (8.0 if args.url else 1.5)
+        resolved = []
+        while True:
+            browser.run("frame", "main", check=False)
+            detected = (browser.run("eval", DETECT_LOGIN_JS, check=False) or {}).get("result") or {}
+            if detected.get("frameSelector"):
+                browser.run("frame", detected["frameSelector"], check=False)
+            if detected.get("fields"):
+                resolved, submit_target = resolve_refs_from_snapshot(
+                    browser, detected.get("fields") or [], detected.get("submit")
+                )
+                if resolved:
+                    break
+            if time.monotonic() >= detect_deadline:
+                break
+            time.sleep(0.4)
         if not resolved:
-            fail("no_login_fields_detected")
+            st = browser.page_state()
+            fail("no_login_fields_detected", detail=f"{st.get('url') or ''} ({st.get('title') or ''})".strip())
         has_pw_field = any(f["kind"] == "password" for f in resolved)
         all_prefilled = all(f.get("hasValue") for f in resolved)
         fields = [{"target": f["target"], "label": f["label"], "kind": f["kind"]} for f in resolved]
+
+    before_state = browser.page_state()
+    current_url = before_state.get("url") or (browser.run("get", "url").get("url") or "")
+    origin = origin_from_url(current_url)
 
     # Step 1: If browser already autofilled all fields and --submit is set, submit directly.
     if all_prefilled and args.submit and not args.force_handoff:
@@ -1335,11 +1391,26 @@ def cmd_login(args, browser):
     # Step 3: Fall back to on-demand tailnet human handoff.
     verify_fields_resolvable(browser, fields)
     ensure_service()
-    rid = create({
+    vault_name, vault_username = vault_save_payload(fields, args.name or vault_entry or "", args.username or "")
+    payload = {
         "kind": "credential", "session": args.session, "fields": fields, "origin": origin,
-        "name": args.name or vault_entry or "", "timeout": args.timeout,
+        "name": vault_name, "timeout": args.timeout,
         "ab_args": browser.ab_args, "ab_env": forwarded_env(),
-    })
+    }
+    if vault_username:
+        payload["vault_username"] = vault_username
+    if args.no_wait:
+        req = create_request(payload)
+        out = {
+            "status": "handoff_ready", "id": req["id"], "url": req["url"],
+            "session": args.session, "fields": [f["label"] for f in fields],
+            "vault": bool(vault_name),
+        }
+        btn = args.submit_target or submit_target
+        if btn:
+            out["submitTarget"] = btn
+        finish(out)
+    rid = create(payload)
     result = wait_for(rid)
 
     if result.get("status") == "filled" and args.submit:
@@ -1444,23 +1515,62 @@ def cmd_verify(args, browser):
         region = {"x": max(0.0, x - pad), "y": max(0.0, y - pad)}
         region["width"] = max(1.0, x + w + pad - region["x"])
         region["height"] = max(1.0, y + h + pad - region["y"])
-    enabled_here = False
     if not status.get("enabled") or not status.get("port"):
         browser.run("stream", "enable")
-        enabled_here = True
         status = browser.run("stream", "status")
     port = status.get("port")
     if not isinstance(port, int):
         fail("stream_unavailable")
+    payload = {
+        "kind": "verify", "session": args.session, "region": region, "stream_port": port,
+        "timeout": args.timeout, "disable_stream": True,
+        "ab_args": browser.ab_args, "ab_env": forwarded_env(),
+    }
+    if args.no_wait:
+        try:
+            req = create_request(payload)
+        except BaseException:
+            browser.run("stream", "disable", check=False)
+            raise
+        finish({"status": "handoff_ready", "id": req["id"], "url": req["url"], "session": args.session})
     try:
-        rid = create({
-            "kind": "verify", "session": args.session, "region": region, "stream_port": port,
-            "timeout": args.timeout, "ab_args": browser.ab_args, "ab_env": forwarded_env(),
-        })
+        rid = create(payload)
         result = wait_for(rid)
     finally:
-        if enabled_here:
-            browser.run("stream", "disable", check=False)
+        browser.run("stream", "disable", check=False)
+    finish(result)
+
+
+def cmd_await(args, browser):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{8,40}", args.request_id):
+        fail("invalid_request_id")
+    if not service_healthy():
+        fail("service_unavailable")
+    result = wait_for(args.request_id, max_wait=args.timeout)
+    if result.get("status") == "filled" and args.submit:
+        browser.preflight()
+        before_state = browser.page_state()
+        btn = args.submit_target
+        if not btn:
+            browser.run("frame", "main", check=False)
+            det = (browser.run("eval", DETECT_LOGIN_JS) or {}).get("result") or {}
+            if det.get("frameSelector"):
+                browser.run("frame", det["frameSelector"])
+            _, btn = resolve_refs_from_snapshot(browser, [], det.get("submit"))
+        if btn:
+            clicked = browser.smart_click(btn)
+            result["submitted"] = clicked
+            if clicked:
+                after, timed_out = browser.wait_post_submit(
+                    before_state, timeout=12, wait_text=args.wait_text, wait_selector=args.wait_selector,
+                )
+                attach_post_submit(result, after, timed_out=timed_out)
+        else:
+            result["submitted"] = False
+    if result.get("status") in ("filled", "done") and (args.snapshot or args.snapshot_i):
+        if "url" not in result:
+            attach_post_submit(result, browser.page_state())
+        attach_snapshot(result, browser, args)
     finish(result)
 
 
@@ -1546,10 +1656,13 @@ def main():
     lg.add_argument("--field", action="append", type=parse_field, default=[],
                     metavar="REF:LABEL[:KIND]", help="Override auto-detected fields")
     lg.add_argument("--name", default="", help="Offer saving to the encrypted vault under this entry name")
+    lg.add_argument("--username", default="", help="Username/email to pair with a password-only two-step login when offering vault save")
     lg.add_argument("--submit", action="store_true", help="Click the observed sign-in button and return post-submit state")
     lg.add_argument("--submit-target", default="", help="Explicit ref/selector for submit button with --submit")
     lg.add_argument("--no-vault", action="store_true", help="Skip automatic encrypted vault lookup")
     lg.add_argument("--force-handoff", action="store_true", help="Skip autofill and vault; always send tailnet link")
+    lg.add_argument("--no-wait", action="store_true",
+                    help="When falling back to phone handoff, print JSON {status, id, url} and exit immediately instead of blocking")
     lg.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
     lg.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     lg.add_argument("--timeout", type=int, default=600)
@@ -1582,6 +1695,9 @@ def main():
                       metavar="REF:LABEL[:KIND]", help="KIND is text, username, email, password, secret or otp")
     cred.add_argument("--timeout", type=int, default=600)
     cred.add_argument("--name", default="", help="Offer saving to the encrypted vault under this entry name")
+    cred.add_argument("--username", default="", help="Username/email to pair with a password-only two-step login when offering vault save")
+    cred.add_argument("--no-wait", action="store_true",
+                      help="Print JSON {status, id, url} and exit immediately instead of blocking")
 
     ver = sub.add_parser("verify", help="Full-screen (or cropped) interactive handoff for CAPTCHAs / 2FA")
     ver.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
@@ -1592,7 +1708,20 @@ def main():
     ver.add_argument("--mobile", action=argparse.BooleanOptionalAction, default=False,
                      help="Resize session viewport to 430x840 before streaming")
     ver.add_argument("--pad", type=int, default=24)
+    ver.add_argument("--no-wait", action="store_true",
+                     help="Print JSON {status, id, url} and exit immediately instead of blocking")
     ver.add_argument("--timeout", type=int, default=900)
+
+    aw = sub.add_parser("await", help="Wait for a --no-wait handoff request to finish (and optionally submit)")
+    aw.add_argument("request_id", help="Request id returned by --no-wait")
+    aw.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    aw.add_argument("--submit", action="store_true", help="Click submit button after credential handoff fills")
+    aw.add_argument("--submit-target", default="", help="Explicit ref/selector for submit button with --submit")
+    aw.add_argument("--wait-text", default="", help="Wait until this text appears after --submit")
+    aw.add_argument("--wait-selector", default="", help="Wait until this CSS selector is visible after --submit")
+    aw.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
+    aw.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
+    aw.add_argument("--timeout", type=int, default=600)
 
     wt = sub.add_parser("wait", help="Wait for an SPA page, redirect, text, or out-of-band approval change")
     wt.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
@@ -1640,6 +1769,9 @@ def main():
         return
     if args.command == "fill":
         cmd_fill(args, browser)
+        return
+    if args.command == "await":
+        cmd_await(args, browser)
         return
     ensure_service()
     if args.command == "credential":

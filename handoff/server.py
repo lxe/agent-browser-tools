@@ -287,17 +287,19 @@ def parse_fields(raw):
     return fields
 
 
-def vault_roles(fields):
-    """Return (username_field, password_field) when unambiguous, else None."""
+def vault_roles(fields, vault_username=""):
+    """Return (username_field_or_None, password_field) when unambiguous, else None."""
     passwords = [f for f in fields if f["kind"] == "password"]
-    users = [f for f in fields if f["kind"] == "username"]
     if len(passwords) != 1:
         return None
+    users = [f for f in fields if f["kind"] == "username"]
     if not users:
         users = [f for f in fields if f["kind"] in ("text", "email")]
-    if len(users) != 1:
-        return None
-    return users[0], passwords[0]
+    if len(users) == 1:
+        return users[0], passwords[0]
+    if not users and isinstance(vault_username, str) and vault_username:
+        return None, passwords[0]
+    return None
 
 
 def validate_value(value):
@@ -406,6 +408,12 @@ class AgentBrowser:
             raise HandoffError("cdp_not_local", 409)
         return url
 
+    async def disable_stream(self, ctx):
+        try:
+            await self.run(ctx, "stream", "disable")
+        except Exception:
+            pass
+
     async def fill(self, ctx, pinned_origin, items):
         """Focus each target with stock agent-browser, then insert text directly over local CDP.
 
@@ -443,6 +451,8 @@ class Request:
         self.expires = self.created + timeout
         self.status = "pending"
         self.result = {}
+        self.finished_at = None
+        self.collected = False
         self.event = asyncio.Event()
         self.failures = 0
         self.calls = Bucket(60, 2)
@@ -450,8 +460,11 @@ class Request:
         self.url_path = ""
         self.fields = []
         self.vault_name = ""
+        self.vault_username = ""
         self.region = None
         self.stream_port = None
+        self.disable_stream = False
+        self.stream_cleaned = False
         self.phone_ws = None
         self._token = token  # handed to the CLI once, then dropped
 
@@ -464,6 +477,7 @@ class Request:
             return False
         self.status = status
         self.result = {"status": status, **meta}
+        self.finished_at = time.monotonic()
         self.event.set()
         return True
 
@@ -503,14 +517,30 @@ class Relay:
     def any_active(self):
         return any(r.status in ("pending", "filling") and not r.expired() for r in self.requests.values())
 
+    def has_uncollected(self, grace=300):
+        now = time.monotonic()
+        return any(
+            r.status in TERMINAL and not r.collected and r.finished_at is not None and (now - r.finished_at) < grace
+            for r in self.requests.values()
+        )
+
     def touch(self):
         self.last_activity = time.monotonic()
+
+    async def cleanup_stream(self, req):
+        if req.kind == "verify" and req.disable_stream and not req.stream_cleaned:
+            req.stream_cleaned = True
+            if hasattr(self.driver, "disable_stream"):
+                await self.driver.disable_stream(req.ctx)
 
     async def sweeper(self, stop_event=None, idle_timeout=0):
         while True:
             await asyncio.sleep(1)
             self.sweep()
-            if self.any_active():
+            for req in list(self.requests.values()):
+                if req.status in TERMINAL and req.disable_stream and not req.stream_cleaned:
+                    await self.cleanup_stream(req)
+            if self.any_active() or self.has_uncollected():
                 self.touch()
             elif idle_timeout > 0 and stop_event is not None and (time.monotonic() - self.last_activity) >= idle_timeout:
                 stop_event.set()
@@ -565,11 +595,15 @@ class Relay:
         if not isinstance(timeout, int) or not 30 <= timeout <= 3600:
             raise HandoffError("invalid_timeout")
         ctx = {"session": session, "ab_args": ab_args, "ab_env": ab_env}
-        fields, vault_name, region, port = [], "", None, None
+        fields, vault_name, vault_username, region, port, disable_stream = [], "", "", None, None, False
         if kind == "credential":
             fields = parse_fields(payload.get("fields"))
             vault_name = payload.get("name") or ""
-            if vault_name and (not NAME_RE.fullmatch(vault_name) or not vault_roles(fields)):
+            vault_username = payload.get("vault_username") or ""
+            if vault_username:
+                if not isinstance(vault_username, str) or len(vault_username) > 512 or BAD_VALUE_RE.search(vault_username):
+                    raise HandoffError("invalid_vault_username")
+            if vault_name and (not NAME_RE.fullmatch(vault_name) or not vault_roles(fields, vault_username)):
                 raise HandoffError("vault_needs_username_and_password_fields")
         else:
             raw = payload.get("region") or {}
@@ -579,6 +613,7 @@ class Relay:
             port = payload.get("stream_port")
             if not isinstance(port, int) or not 0 < port < 65536:
                 raise HandoffError("invalid_stream_port")
+            disable_stream = bool(payload.get("disable_stream"))
         if self.busy(session):
             raise HandoffError("session_busy", 409)
         await self.driver.preflight(ctx)
@@ -596,7 +631,8 @@ class Relay:
         req.origin = origin or ""
         parts = urlsplit(url)
         req.url_path = (origin or "") + (parts.path or "/")
-        req.fields, req.vault_name, req.region, req.stream_port = fields, vault_name, region, port
+        req.fields, req.vault_name, req.vault_username = fields, vault_name, vault_username
+        req.region, req.stream_port, req.disable_stream = region, port, disable_stream
         self.requests[req.id] = req
         self.touch()
         link = self.base_url + "/h/" + req.id + "#" + req.take_token()
@@ -612,7 +648,10 @@ class Relay:
                 await asyncio.wait_for(req.event.wait(), min(max(timeout, 1), 60))
             except asyncio.TimeoutError:
                 req.expired()
-        return req.result if req.status in TERMINAL else {"status": req.status}
+        if req.status in TERMINAL:
+            req.collected = True
+            return req.result
+        return {"status": req.status}
 
     def cancel(self, rid):
         req = self.requests.get(rid) if RID_RE.fullmatch(rid or "") else None
@@ -621,7 +660,10 @@ class Relay:
         if req.status == "filling":
             return {"status": "filling"}
         req.finish("cancelled", by="agent")
-        return req.result if req.status in TERMINAL else {"status": req.status}
+        if req.status in TERMINAL:
+            req.collected = True
+            return req.result
+        return {"status": req.status}
 
     # ---- phone operations
     def info(self, req):
@@ -674,12 +716,14 @@ class Relay:
             return req.result
         meta = {"fields": filled}
         if save:
-            roles = vault_roles(req.fields)
+            roles = vault_roles(req.fields, req.vault_username)
             by_id = {f["id"]: v for f, v in items}
             try:
+                username_val = by_id[roles[0]["id"]] if roles[0] is not None else req.vault_username
+                password_val = by_id[roles[1]["id"]]
                 await asyncio.get_running_loop().run_in_executor(
                     None, self.save_to_vault, req.vault_name, req.url_path,
-                    by_id[roles[0]["id"]], by_id[roles[1]["id"]], replace)
+                    username_val, password_val, replace)
                 meta["vault"] = "saved"
                 meta["name"] = req.vault_name
             except ValueError:
@@ -798,6 +842,7 @@ async def api_handler(request):
     else:
         req.finish("cancelled", by="owner")
     await close_phone(req)
+    await relay.cleanup_stream(req)
     return web.json_response(req.result)
 
 
@@ -1005,7 +1050,13 @@ async def control_wait(request):
 
 
 async def control_cancel(request):
-    return web.json_response(request.app[RELAY].cancel(request.match_info["rid"]))
+    relay = request.app[RELAY]
+    rid = request.match_info["rid"]
+    result = relay.cancel(rid)
+    req = relay.requests.get(rid)
+    if req is not None and req.status in TERMINAL:
+        await relay.cleanup_stream(req)
+    return web.json_response(result)
 
 
 async def control_health(request):

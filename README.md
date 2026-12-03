@@ -76,14 +76,20 @@ agent-browser-handoff open https://example.com --new-tab --label work --wait --s
 # Open a desktop-heavy dashboard at 1280x800 and wait for specific text
 agent-browser-handoff open https://console.example.com --new-tab --viewport 1280x800 --wait-text "Dashboard" --snapshot-i
 
-# Authenticate: autofill -> encrypted vault -> tailnet phone handoff
-agent-browser-handoff login --url https://example.com/login --name example --submit --snapshot-i
+# Authenticate: autofill -> encrypted vault -> non-blocking tailnet phone handoff
+agent-browser-handoff login --url https://example.com/login --name example --submit --no-wait --snapshot-i
+
+# Two-step password-only login (pair known email with password field for vault save)
+agent-browser-handoff login --username you@example.com --name example --submit --no-wait
+
+# Resume after the user completes a --no-wait handoff link on their phone
+agent-browser-handoff await REQUEST_ID --submit --snapshot-i
 
 # Insert a verification code (from any service/tool) over stdin via direct local CDP
 printf '%s' "$CODE" | agent-browser-handoff fill @e12 --stdin --submit --snapshot-i
 
-# Hand off a CAPTCHA, bot check, or interactive 2FA to your phone
-agent-browser-handoff verify
+# Hand off a CAPTCHA, bot check, multi-step SSO, or interactive 2FA to your phone
+agent-browser-handoff verify --no-wait
 
 # Click a button/link (including ::before/::after overlays) and wait for hydration + next @refs
 agent-browser-handoff click @e42 --snapshot-i

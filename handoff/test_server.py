@@ -33,6 +33,7 @@ class FakeDriver:
         self.urls = []
         self.fill_calls = []
         self.preflights = 0
+        self.disable_stream_calls = []
 
     async def preflight(self, ctx):
         self.preflights += 1
@@ -44,6 +45,9 @@ class FakeDriver:
     async def fill(self, ctx, origin, items):
         self.fill_calls.append((origin, [(f["label"], v) for f, v in items]))
         return [f["label"] for f, _ in items]
+
+    async def disable_stream(self, ctx):
+        self.disable_stream_calls.append(ctx["session"])
 
 
 def config(**extra):
@@ -352,6 +356,78 @@ class FillTests(RelayCase):
                                     "username": "me@example.com"}])
         profile = manager.read_profile(self.relay.vault_module.Vault(vault_root), entry)
         self.assertEqual(profile["password"], SECRET)
+
+    async def test_vault_save_two_step_password_only(self):
+        vault_root = Path(self.relay.config["vault_root"])
+        pw_only = [{"target": "@e5", "label": "Password", "kind": "password"}]
+        with self.assertRaises(server.HandoffError) as ctx:
+            await self.credential(fields=pw_only, name="twostep-login", session="twostep-err")
+        self.assertEqual(ctx.exception.code, "vault_needs_username_and_password_fields")
+
+        rid, token, _ = await self.credential(
+            fields=pw_only, name="twostep-login", vault_username="step2@example.com", session="twostep-ok"
+        )
+        info = await (await self.post(rid, "info", token)).json()
+        self.assertTrue(info["vault"])
+        response = await self.post(rid, "submit", token, {"values": {"f0": SECRET}, "save": True})
+        result = await response.json()
+        self.assertEqual(result["vault"], "saved")
+        entry = vault_root / "auth" / "twostep-login.json"
+        self.assertTrue(entry.exists())
+        sys.path.insert(0, str(HERE.parent / "credential-manager"))
+        import manager
+        listing = manager.entries(self.relay.vault_module.Vault(vault_root))
+        self.assertEqual(listing, [{"name": "twostep-login", "url": "https://login.example.com/signin",
+                                    "username": "step2@example.com"}])
+        profile = manager.read_profile(self.relay.vault_module.Vault(vault_root), entry)
+        self.assertEqual(profile["password"], SECRET)
+
+    async def test_verify_disable_stream_cleanup_and_uncollected_grace(self):
+        # 1. Phone posts done -> disable_stream called, uncollected holds until wait()
+        created = await self.relay.create({
+            "kind": "verify", "session": "v-done", "stream_port": 9, "disable_stream": True,
+            "region": {"x": 1, "y": 2, "width": 30, "height": 40},
+        })
+        rid, token = created["url"].split("/h/")[1].split("#")
+        response = await self.post(rid, "done", token)
+        self.assertEqual((await response.json())["status"], "done")
+        self.assertEqual(self.driver.disable_stream_calls, ["v-done"])
+        self.assertTrue(self.relay.has_uncollected())
+        waited = await self.relay.wait(rid, 1)
+        self.assertEqual(waited["status"], "done")
+        self.assertFalse(self.relay.has_uncollected())
+
+        # 2. Agent cancels via Unix control socket -> disable_stream called
+        runtime = Path(tempfile.mkdtemp(prefix="handoff-vctl-"))
+        runtime.chmod(0o700)
+        runner = web.AppRunner(server.build_control_app(self.relay), access_log=None)
+        await runner.setup()
+        sock = str(runtime / "control.sock")
+        await web.UnixSite(runner, sock).start()
+        try:
+            c2 = await self.relay.create({
+                "kind": "verify", "session": "v-cancel", "stream_port": 9, "disable_stream": True,
+                "region": {"x": 1, "y": 2, "width": 30, "height": 40},
+            })
+            async with aiohttp.ClientSession(connector=aiohttp.UnixConnector(path=sock)) as http:
+                async with http.post("http://localhost/requests/" + c2["id"] + "/cancel") as r2:
+                    self.assertEqual((await r2.json())["status"], "cancelled")
+            self.assertEqual(self.driver.disable_stream_calls, ["v-done", "v-cancel"])
+        finally:
+            await runner.cleanup()
+
+        # 3. Expired verify request -> sweeper calls disable_stream
+        c3 = await self.relay.create({
+            "kind": "verify", "session": "v-exp", "stream_port": 9, "disable_stream": True,
+            "region": {"x": 1, "y": 2, "width": 30, "height": 40},
+        })
+        req3 = self.relay.requests[c3["id"]]
+        req3.expires = time.time() - 1
+        req3.collected = True
+        self.relay.last_activity -= 5
+        stop = asyncio.Event()
+        await asyncio.wait_for(self.relay.sweeper(stop_event=stop, idle_timeout=2), timeout=3)
+        self.assertEqual(self.driver.disable_stream_calls, ["v-done", "v-cancel", "v-exp"])
 
 
 class WebSocketTests(RelayCase):

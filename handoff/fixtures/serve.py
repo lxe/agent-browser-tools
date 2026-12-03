@@ -131,8 +131,18 @@ customElements.define('c-scp-login', class extends HTMLElement {
                     "<button id=next onclick=\"location.href='/login/step2?page=" + html.escape(pid) +
                     "'\">Next</button>", "watch(user,'user');", pid)
     if kind == "step2":
-        return page("Step 2", "<h1>Step 2</h1><label for=pass>Password</label><input id=pass type=password>",
-                    "watch(pass,'pass');", pid)
+        return page("Step 2", "<h1>Step 2</h1><form id=f onsubmit=\"return false\">"
+                    "<label for=pass>Password</label><input id=pass type=password>"
+                    "<button id=go type=submit>Sign in</button></form>", r"""
+watch(pass,'pass');
+go.addEventListener('click', () => {
+  rec('submit', {pass: pass.value});
+  document.querySelector('h1').textContent = 'Signed in';
+  f.remove();
+});""", pid)
+    if kind == "redirect-to-plain":
+        return page("Signing in", "<h1>Signing in...</h1><p>Redirecting to login form...</p>",
+                    "setTimeout(() => { location.href = '/login/plain?page=" + html.escape(pid) + "'; }, 700);", pid)
     if kind in ("rerender", "rerender-blur"):
         refocus = "true" if kind == "rerender" else "false"
         return page("Re-rendering login", LOGIN_FORM, """

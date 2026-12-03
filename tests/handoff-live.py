@@ -351,6 +351,98 @@ def main():
         assert not r_wt.get("timed_out"), r_wt
         passed.append("open:label+viewport+wait-text+until-change")
 
+        # 7g. Non-blocking --no-wait + await + delayed redirect login + two-step password-only (--username & graceful --name skip)
+        s7g = "abh-nw-" + secrets.token_hex(3)
+        h.sessions.append(s7g)
+        step2_pw1 = "Step2-NoUser-" + secrets.token_hex(6) + "!"
+        step2_pw2 = "Step2-Vault-" + secrets.token_hex(6) + "!"
+        step2_user = "twostep+" + secrets.token_hex(3) + "@example.test"
+
+        # 7g-1: `login --url` waits across a 700ms redirect and returns handoff_ready immediately with --no-wait
+        r_rd, o_rd, e_rd, rc_rd = h.finish(h.cli(
+            s7g, "login", "--session", s7g,
+            "--url", h.site + "/login/redirect-to-plain?page=live-redir",
+            "--name", "redir-entry", "--submit", "--no-wait",
+        ))
+        cli_outputs.extend([o_rd, e_rd])
+        assert rc_rd == 0 and r_rd["status"] == "handoff_ready" and r_rd.get("id") and r_rd.get("url"), (rc_rd, r_rd)
+        assert r_rd.get("vault") is True and r_rd.get("submitTarget"), r_rd
+        phone_rd = Phone(h, r_rd["url"])
+        st_c, _ = phone_rd.post("cancel")
+        assert st_c == 200, st_c
+        r_rd_aw, o_rd_aw, e_rd_aw, rc_rd_aw = h.finish(h.cli(s7g, "await", r_rd["id"], "--session", s7g))
+        cli_outputs.extend([o_rd_aw, e_rd_aw])
+        assert rc_rd_aw == 2 and r_rd_aw["status"] == "cancelled", (rc_rd_aw, r_rd_aw)
+
+        # 7g-2: Password-only step 2 with --name and NO --username must succeed (vault: false) instead of failing
+        s7g2 = h.new_session(h.site + "/login/step2?page=live-step2-nouser")
+        ref_p1 = h.ref_for(s7g2, "Password")
+        r_s2a, o_s2a, e_s2a, rc_s2a = h.finish(h.cli(
+            s7g2, "credential", "--session", s7g2,
+            "--field", ref_p1 + ":Password:password",
+            "--name", "step2-ignored", "--no-wait",
+        ))
+        cli_outputs.extend([o_s2a, e_s2a])
+        assert rc_s2a == 0 and r_s2a["status"] == "handoff_ready" and r_s2a["vault"] is False, (rc_s2a, r_s2a)
+        phone_s2a = Phone(h, r_s2a["url"])
+        st_s2a, resp_s2a = phone_s2a.post("submit", {"values": {"f0": step2_pw1}})
+        assert st_s2a == 200 and resp_s2a["status"] == "filled", (st_s2a, resp_s2a)
+        r_s2a_aw, o_s2a_aw, e_s2a_aw, rc_s2a_aw = h.finish(h.cli(
+            s7g2, "await", r_s2a["id"], "--session", s7g2, "--submit", "--snapshot-i",
+        ))
+        cli_outputs.extend([o_s2a_aw, e_s2a_aw])
+        assert rc_s2a_aw == 0 and r_s2a_aw["status"] == "filled" and r_s2a_aw.get("submitted") is True, (rc_s2a_aw, r_s2a_aw)
+        assert "Signed in" in (r_s2a_aw.get("headings") or []), r_s2a_aw
+        assert h.wait_fields("live-step2-nouser", {"pass": step2_pw1}).get("pass") == step2_pw1
+
+        # 7g-3: Password-only step 2 WITH --username + --name offers vault save (vault: true) and fills via --no-wait + await
+        s7g3 = h.new_session(h.site + "/login/step2?page=live-step2-vault")
+        r_s2b, o_s2b, e_s2b, rc_s2b = h.finish(h.cli(
+            s7g3, "login", "--session", s7g3, "--force-handoff",
+            "--username", step2_user, "--name", "twostep-vault", "--no-wait",
+        ))
+        cli_outputs.extend([o_s2b, e_s2b])
+        assert rc_s2b == 0 and r_s2b["status"] == "handoff_ready" and r_s2b["vault"] is True, (rc_s2b, r_s2b)
+        phone_s2b = Phone(h, r_s2b["url"])
+        st_i2b, info_s2b = phone_s2b.post("info")
+        assert st_i2b == 200 and info_s2b["vault"] is True and info_s2b["vaultName"] == "twostep-vault", (st_i2b, info_s2b)
+        st_s2b, resp_s2b = phone_s2b.post("submit", {"values": {"f0": step2_pw2}, "save": False})
+        assert st_s2b == 200 and resp_s2b["status"] == "filled", (st_s2b, resp_s2b)
+        r_s2b_aw, o_s2b_aw, e_s2b_aw, rc_s2b_aw = h.finish(h.cli(s7g3, "await", r_s2b["id"], "--session", s7g3))
+        cli_outputs.extend([o_s2b_aw, e_s2b_aw])
+        assert rc_s2b_aw == 0 and r_s2b_aw["status"] == "filled", (rc_s2b_aw, r_s2b_aw)
+        assert h.wait_fields("live-step2-vault", {"pass": step2_pw2}).get("pass") == step2_pw2
+        passed.append("handoff:no-wait+await+redirect+two-step-vault")
+
+        # 7h. Non-blocking verify --no-wait + await + automatic relay stream disable
+        s7h = h.new_session(h.site + "/verify/box?page=live-verify-nw", viewport=(430, 840))
+        h.ab(s7h, "stream", "disable")
+        assert h.ab(s7h, "stream", "status").get("enabled") is False
+        r_vnw, o_vnw, e_vnw, rc_vnw = h.finish(h.cli(s7h, "verify", "--session", s7h, "--no-wait"))
+        cli_outputs.extend([o_vnw, e_vnw])
+        assert rc_vnw == 0 and r_vnw["status"] == "handoff_ready" and r_vnw.get("id") and r_vnw.get("url"), (rc_vnw, r_vnw)
+        st_stream_on = h.ab(s7h, "stream", "status")
+        assert st_stream_on.get("enabled") is True, st_stream_on
+        phone_vnw = Phone(h, r_vnw["url"]).open_view()
+        try:
+            phone_vnw.fresh_frame()
+            hit_vnw = phone_vnw.find_color((0x22, 0xBB, 0x66))
+            assert hit_vnw is not None, "box not visible in --no-wait verify stream"
+            phone_vnw.tap(hit_vnw[0], hit_vnw[1])
+            assert h.wait_event("live-verify-nw", "success") is not None
+            st_done, resp_done = phone_vnw.post("done")
+            assert st_done == 200 and resp_done["status"] == "done", (st_done, resp_done)
+        finally:
+            phone_vnw.close_view()
+        r_vnw_aw, o_vnw_aw, e_vnw_aw, rc_vnw_aw = h.finish(h.cli(
+            s7h, "await", r_vnw["id"], "--session", s7h, "--snapshot-i",
+        ))
+        cli_outputs.extend([o_vnw_aw, e_vnw_aw])
+        assert rc_vnw_aw == 0 and r_vnw_aw["status"] == "done" and "Verified" in (r_vnw_aw.get("snapshot") or ""), (rc_vnw_aw, r_vnw_aw)
+        st_stream_off = h.ab(s7h, "stream", "status")
+        assert st_stream_off.get("enabled") is False, st_stream_off
+        passed.append("verify:no-wait+await+auto-stream-disable")
+
         # 8. Persistent agent profile: state survives across sessions, lock refuses concurrent session, --ephemeral clones agent profile
         p_dir = h.root / "persistent-agent"
         p_cfg = h.root / "persistent-cfg.json"
@@ -410,7 +502,7 @@ def main():
         passed.append("profile:persistent+lock-guard+ephemeral")
 
         # Secret hygiene check
-        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user]
+        secrets_list = [secret_pw, secret_user, iframe_pw, otp_code, clerk_code, spa_pw, spa_user, lwc_pw, lwc_user, v_pw, v_user, step2_pw1, step2_pw2]
         for text in cli_outputs:
             for s in secrets_list:
                 assert s not in text, "secret leaked in CLI output"
