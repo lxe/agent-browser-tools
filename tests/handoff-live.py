@@ -443,6 +443,47 @@ def main():
         assert st_stream_off.get("enabled") is False, st_stream_off
         passed.append("verify:no-wait+await+auto-stream-disable")
 
+        # 7i. `state`: chips, field values (password redacted), files, dialogs; `--brief`; default settle on `open`
+        s7i = "abh-state-" + secrets.token_hex(3)
+        h.sessions.append(s7i)
+        r_o, o_o, e_o, rc_o = h.finish(h.cli(s7i, "--brief", "open", "--session", s7i, h.site + "/verify/compose?page=live-compose"))
+        cli_outputs.extend([o_o, e_o])
+        assert rc_o == 0 and r_o["status"] == "open" and "headings" not in r_o and not r_o.get("timed_out"), (rc_o, r_o)
+        att = Path(h.root) / "attach-me.txt"
+        att.write_text("attachment body")
+        h.ab(s7i, "upload", "#att", str(att))
+        r_st, o_st, e_st, rc_st = h.finish(h.cli(s7i, "state", "--session", s7i))
+        cli_outputs.extend([o_st, e_st])
+        assert rc_st == 0 and r_st["status"] == "state", (rc_st, r_st)
+        byl = {f["label"]: f for f in r_st["fields"]}
+        assert byl["Subject"]["value"] == "Quarterly update", r_st["fields"]
+        assert byl["Message Body"]["value"] == "Hello team", r_st["fields"]
+        assert byl["Pin"]["value"].startswith("<redacted") and "hunter2" not in o_st, byl["Pin"]
+        assert any(f.get("checked") is True for f in r_st["fields"]), r_st["fields"]
+        assert any("attach-me.txt" in x for f in r_st["files"] for x in f["files"]), r_st["files"]
+        assert any("Recipient: casey@example.test" in s for s in r_st["selected"]), r_st["selected"]
+        dlg = r_st["dialogs"][0]
+        assert "Casey Doe" in dlg["text"] and any("Recipient: casey@example.test" in x for x in dlg.get("labelled", [])), dlg
+        assert {"label": "Discard", "disabled": True} in r_st["buttons"], r_st["buttons"]
+        r_sc, o_sc, e_sc, rc_sc = h.finish(h.cli(s7i, "state", "--session", s7i, "--scope", "#to"))
+        assert rc_sc == 0 and "Casey Doe" in r_sc["dialogs"][0]["text"], r_sc
+        r_bad, _, _, rc_bad2 = h.finish(h.cli(s7i, "state", "--session", s7i, "--scope", "#nope"))
+        assert rc_bad2 != 0 and r_bad["error"] == "scope_not_found", r_bad
+        passed.append("state:fields+chips+files+dialogs+redaction+brief")
+
+        # 7j. `download` creates the folder, verifies the file, rejects directories; `recover` reports healthy
+        s7j = h.new_session(h.site + "/verify/download?page=live-download")
+        dl_dir = Path(h.root) / "new" / "nested" / "dir"
+        dl_path = dl_dir / "report.txt"
+        r_dl, o_dl, e_dl, rc_dl = h.finish(h.cli(s7j, "download", "--session", s7j, "#dl", str(dl_path)))
+        cli_outputs.extend([o_dl, e_dl])
+        assert rc_dl == 0 and r_dl["status"] == "downloaded" and dl_path.read_text() == "report contents\n", (rc_dl, r_dl, o_dl, e_dl)
+        r_dd, _, _, rc_dd = h.finish(h.cli(s7j, "download", "--session", s7j, "#dl", str(dl_dir) + "/"))
+        assert rc_dd != 0 and r_dd["error"] == "download_path_is_directory", r_dd
+        r_rc, _, _, rc_rc = h.finish(h.cli(s7j, "recover", "--session", s7j))
+        assert rc_rc == 0 and r_rc["status"] == "healthy", (rc_rc, r_rc)
+        passed.append("download:mkdir+verify+recover:healthy")
+
         # 8. Persistent agent profile: state survives across sessions, lock refuses concurrent session, --ephemeral clones agent profile
         p_dir = h.root / "persistent-agent"
         p_cfg = h.root / "persistent-cfg.json"

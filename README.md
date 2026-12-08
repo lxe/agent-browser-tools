@@ -93,6 +93,16 @@ printf '%s' "$CODE" | agent-browser-handoff fill @e12 --stdin --submit --snapsho
 # Hand off a CAPTCHA, bot check, multi-step SSO, or interactive 2FA to your phone
 agent-browser-handoff verify --no-wait
 
+# Verify form/compose state (field values, chips, attachments, dialogs) without a screenshot
+agent-browser-handoff state --scope 'div[role=dialog]'
+
+# Save a download (creates the folder, verifies the file) and recover a hung tab
+agent-browser-handoff download @e12 ~/Downloads/report.pdf
+agent-browser-handoff recover
+
+# Compact JSON on any command
+agent-browser-handoff --brief click @e42
+
 # Click a button/link (including ::before/::after overlays) and wait for hydration + next @refs
 agent-browser-handoff click @e42 --snapshot-i
 

@@ -62,6 +62,15 @@ class CdpBridgeTests(unittest.TestCase):
             with self.assertRaises(Exception):
                 handoff_cli.parse_viewport(bad)
 
+    def test_transient_error_detection_and_brief(self):
+        for msg in ("Failed to read: Resource temporarily unavailable (os error 11)",
+                    "CDP command timed out: Runtime.evaluate", "Cannot switch to tab t17: tab is not responding"):
+            self.assertTrue(handoff_cli.is_transient_error(msg), msg)
+        self.assertFalse(handoff_cli.is_transient_error("Element not found: @e1"))
+        slim = handoff_cli.brief_filter({"status": "clicked", "url": "u", "headings": ["x"], "buttons": ["y"],
+                                         "hasPasswordInput": False, "hasOtpInput": True, "error": None})
+        self.assertEqual(slim, {"status": "clicked", "url": "u", "hasOtpInput": True})
+
     def test_vault_save_payload(self):
         two_fields = [
             {"target": "@e1", "label": "Email", "kind": "email"},

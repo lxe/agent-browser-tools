@@ -308,6 +308,18 @@ box.addEventListener('click', e => {
   if (!moved) { moved = true; box.style.left = '520px'; box.style.top = '320px'; box.textContent = 'Again';
     rec('moved', {x: e.clientX, y: e.clientY}); return; }
   rec('success', {widget: 'moving', x: e.clientX, y: e.clientY}); });""", pid)
+    if kind == "compose":
+        # Chips/attachments/values that `snapshot -i` does not expose.
+        return page("Compose", "<div role=dialog aria-label='New message'><h1>New message</h1>"
+                    "<div id=to><span role=option aria-selected=true aria-label='Recipient: casey@example.test'>Casey Doe</span></div>"
+                    "<label for=subj>Subject</label><input id=subj value='Quarterly update'>"
+                    "<div id=body contenteditable=true role=textbox aria-label='Message Body'>Hello team</div>"
+                    "<input type=file id=att aria-label='Attach files'>"
+                    "<label><input type=checkbox id=cc checked> Copy me</label>"
+                    "<label for=pin>Pin</label><input id=pin type=password value='hunter2-secret'>"
+                    "<button type=button id=send>Send</button><button type=button disabled>Discard</button></div>", "", pid)
+    if kind == "download":
+        return page("Download", "<h1>Reports</h1><a id=dl download=report.txt href='/file/report.txt'>Download report</a>", "", pid)
     if kind == "pseudo-after":
         # Reproduces elements with an enlarged ::after hit box (upstream agent-browser#2818).
         return page("Pseudo After",
@@ -320,6 +332,11 @@ hit.addEventListener('click', () => {
   hit.textContent = 'Confirmed';
 });""", pid)
     raise web.HTTPNotFound()
+
+
+async def file_download(request):
+    return web.Response(body=b"report contents\n", content_type="application/octet-stream",
+                        headers={"Content-Disposition": "attachment; filename=report.txt"})
 
 
 async def record(request):
@@ -355,6 +372,7 @@ async def main():
     app.router.add_get("/login/{kind}", login)
     app.router.add_get("/frame/login", frame_login)
     app.router.add_get("/verify/{kind}", verify)
+    app.router.add_get("/file/{name}", file_download)
     app.router.add_post("/record", record)
     app.router.add_get("/results", results)
     app.router.add_post("/reset", reset)

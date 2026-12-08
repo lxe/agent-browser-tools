@@ -15,6 +15,9 @@ verification proxy):
   agent-browser-handoff await REQUEST_ID [--session main] [--submit] [--submit-target @eN] [--snapshot-i]
   agent-browser-handoff sync-profile [--from helium:Default] [--to PATH] [--dry-run]
   agent-browser-handoff wait [--session main] [--from-url URL | --until-change] [--timeout 15]
+  agent-browser-handoff state [--session main] [--scope CSS]
+  agent-browser-handoff download [--session main] TARGET PATH
+  agent-browser-handoff recover [--session main]
   agent-browser-handoff status [--session main]
 """
 import argparse
@@ -254,16 +257,22 @@ PAGE_STATE_JS = r"""(() => {
   }
   const headings = [], buttons = [], errors = [];
   let hasPw = false, hasOtp = false, busy = false, elemCount = 0;
+  // Accessible-name widgets often render the label twice ("CancelCancel"); collapse exact doubles.
+  const clean = s => {
+    s = (s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+    const h = s.length / 2;
+    return (s.length > 2 && s.length % 2 === 0 && s.slice(0, h) === s.slice(h)) ? s.slice(0, h) : s;
+  };
   for (const doc of docs) {
     for (const h of collectDeep(doc, 'h1,h2,h3')) {
       if (!vis(h)) continue;
-      const t = h.textContent.replace(/\s+/g, ' ').trim();
-      if (t && !headings.includes(t) && headings.length < 4) headings.push(t.slice(0, 120));
+      const t = clean(h.textContent);
+      if (t && t.length <= 160 && !headings.includes(t) && headings.length < 4) headings.push(t.slice(0, 80));
     }
     for (const b of collectDeep(doc, 'button, input[type=submit]')) {
       if (!vis(b) || b.disabled) continue;
-      const t = (b.tagName === 'INPUT' ? b.value : b.textContent).replace(/\s+/g, ' ').trim();
-      if (t && !buttons.includes(t) && buttons.length < 5) buttons.push(t.slice(0, 60));
+      const t = clean(b.tagName === 'INPUT' ? b.value : b.textContent);
+      if (t && !buttons.includes(t) && buttons.length < 5) buttons.push(t.slice(0, 40));
     }
     for (const el of collectDeep(doc, 'button, a[href], input, select, textarea, [role=button], [role=link]')) {
       if (vis(el)) elemCount++;
@@ -300,8 +309,147 @@ PAGE_STATE_JS = r"""(() => {
     textLen: Math.max(bodyLen, shadowLen),
     elemCount,
     busy,
+    ready: document.readyState,
+    resources: (performance.getEntriesByType && performance.getEntriesByType('resource').length) || 0,
   };
 })()"""
+
+# Read-only structured page state: every visible form control with its label and current value
+# (passwords are redacted to a length), selected files, open dialogs/forms with their visible text,
+# selected/pressed tokens, alerts, and focus. Generic HTML/ARIA only; traverses open shadow DOMs and
+# same-origin iframes. This is what `snapshot -i` omits (chips, attachments, field values).
+STATE_JS = r"""((scope) => {
+  const vis = el => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 2 || r.height <= 2) return false;
+    try {
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      if (cs.visibility === 'hidden' || cs.display === 'none' || parseFloat(cs.opacity || '1') === 0) return false;
+    } catch (e) {}
+    return true;
+  };
+  const collectDeep = (root, selector) => {
+    const out = [];
+    const walk = node => {
+      if (!node || !node.querySelectorAll) return;
+      for (const el of node.querySelectorAll(selector)) out.push(el);
+      for (const el of node.querySelectorAll('*')) if (el.shadowRoot) walk(el.shadowRoot);
+    };
+    walk(root);
+    return out;
+  };
+  const norm = s => (s || '').replace(/\u00a0/g, ' ').replace(/\s+/g, ' ').trim();
+  const roots = [document];
+  for (const fr of collectDeep(document, 'iframe')) {
+    try { if (fr.contentDocument && fr.contentDocument.defaultView.origin === window.origin) roots.push(fr.contentDocument); } catch (e) {}
+  }
+  let scoped = null;
+  if (scope) {
+    for (const r of roots) { try { scoped = collectDeep(r, scope)[0] || null; } catch (e) {} if (scoped) break; }
+    if (!scoped) return { error: 'scope_not_found' };
+  }
+  const scan = scoped ? [scoped] : roots;
+  const nameOf = el => {
+    const doc = el.ownerDocument;
+    const root = (typeof el.getRootNode === 'function' ? el.getRootNode() : doc) || doc;
+    const a = el.getAttribute('aria-label');
+    if (a && norm(a)) return norm(a);
+    const lby = el.getAttribute('aria-labelledby');
+    if (lby) {
+      const t = lby.split(/\s+/).map(id => ((root.getElementById ? root.getElementById(id) : null) || doc.getElementById(id))?.textContent || '').join(' ');
+      if (norm(t)) return norm(t);
+    }
+    if (el.id) {
+      let l = null;
+      try { l = (root.querySelector && root.querySelector('label[for="' + CSS.escape(el.id) + '"]')) || doc.querySelector('label[for="' + CSS.escape(el.id) + '"]'); } catch (e) {}
+      if (l && norm(l.textContent)) return norm(l.textContent);
+    }
+    const pl = el.closest && el.closest('label');
+    if (pl && norm(pl.textContent)) return norm(pl.textContent);
+    return norm(el.placeholder || el.title || el.name || el.id || '');
+  };
+  const FIELD_SEL = 'input, textarea, select, [contenteditable=""], [contenteditable="true"], [role=textbox], [role=combobox], [role=searchbox], [role=switch], [role=checkbox], [role=radio], [role=slider], [role=spinbutton]';
+  const fields = [], files = [], dialogs = [], selected = [], alerts = [], buttons = [];
+  const seen = new Set();
+  for (const root of scan) {
+    for (const el of collectDeep(root, FIELD_SEL)) {
+      if (seen.has(el)) continue; seen.add(el);
+      const tag = el.tagName.toLowerCase();
+      const type = tag === 'input' ? (el.type || 'text').toLowerCase() : '';
+      if (type === 'file') {
+        const names = el.files ? Array.from(el.files).map(f => f.name) : [];
+        if (names.length) files.push({ label: nameOf(el), files: names.slice(0, 20) });
+        continue;
+      }
+      if (type === 'hidden' || type === 'submit' || type === 'button' || type === 'reset' || type === 'image') continue;
+      if (!vis(el)) continue;
+      const role = el.getAttribute('role') || (tag === 'input' ? type : tag);
+      const f = { label: nameOf(el).slice(0, 80), role };
+      if (type === 'password') {
+        f.value = el.value ? '<redacted ' + el.value.length + ' chars>' : '';
+      } else if (type === 'checkbox' || type === 'radio' || role === 'checkbox' || role === 'radio' || role === 'switch') {
+        f.checked = el.checked !== undefined ? !!el.checked : el.getAttribute('aria-checked') === 'true';
+      } else if (tag === 'select') {
+        f.value = norm(Array.from(el.selectedOptions || []).map(o => o.textContent).join(', ')).slice(0, 120);
+      } else if (tag === 'input' || tag === 'textarea') {
+        f.value = String(el.value || '').slice(0, 200);
+      } else {
+        f.value = norm(el.innerText || el.textContent).slice(0, 200);
+      }
+      if (el.required || el.getAttribute('aria-required') === 'true') f.required = true;
+      if (el.disabled || el.getAttribute('aria-disabled') === 'true') f.disabled = true;
+      if (el.getAttribute('aria-invalid') === 'true' || (el.validity && !el.validity.valid && el.value)) f.invalid = true;
+      if (el.ownerDocument.activeElement === el) f.focused = true;
+      fields.push(f);
+      if (fields.length >= 60) break;
+    }
+    for (const el of collectDeep(root, '[aria-selected="true"], [aria-pressed="true"], [aria-checked="true"], [aria-current]:not([aria-current="false"])')) {
+      if (!vis(el) || FIELD_SEL && el.matches && el.matches('input, textarea, select')) continue;
+      const t = norm(el.getAttribute('aria-label') || el.innerText || el.textContent).slice(0, 80);
+      if (t && !selected.includes(t) && selected.length < 12) selected.push(t);
+    }
+    for (const el of collectDeep(root, '[role=alert], [role=status], [aria-live="assertive"]')) {
+      if (!vis(el)) continue;
+      const t = norm(el.innerText || el.textContent);
+      if (t && t.length < 240 && !alerts.includes(t) && alerts.length < 6) alerts.push(t);
+    }
+    for (const el of collectDeep(root, 'button, [role=button], input[type=submit], input[type=button]')) {
+      if (!vis(el)) continue;
+      const t = norm(el.getAttribute('aria-label') || (el.tagName === 'INPUT' ? el.value : el.innerText || el.textContent)).slice(0, 50);
+      if (!t) continue;
+      const dis = el.disabled || el.getAttribute('aria-disabled') === 'true';
+      const key = t + (dis ? '!' : '');
+      if (!buttons.some(b => b.key === key) && buttons.length < 24) buttons.push({ key, label: t, ...(dis ? { disabled: true } : {}) });
+    }
+    if (!scoped) {
+      for (const el of collectDeep(root, '[role=dialog], [role=alertdialog], dialog[open], form')) {
+        if (!vis(el)) continue;
+        const text = norm(el.innerText || el.textContent);
+        if (!text) continue;
+        // Names that exist only as aria-labels on non-control descendants (chips, tokens, attachments).
+        const hidden = [];
+        for (const x of el.querySelectorAll('[aria-label]')) {
+          if (x.matches('button, input, textarea, select, a, [role=button], [role=textbox], [role=combobox]')) continue;
+          const a = norm(x.getAttribute('aria-label'));
+          if (a && !text.includes(a) && !hidden.includes(a) && hidden.length < 12) hidden.push(a.slice(0, 120));
+        }
+        dialogs.push({ kind: el.getAttribute('role') || el.tagName.toLowerCase(), label: nameOf(el).slice(0, 60), text: text.slice(0, 700), ...(hidden.length ? { labelled: hidden } : {}) });
+        if (dialogs.length >= 4) break;
+      }
+    } else {
+      dialogs.push({ kind: 'scope', text: norm(scoped.innerText || scoped.textContent).slice(0, 1500) });
+    }
+  }
+  const ae = document.activeElement;
+  return {
+    url: location.href,
+    title: document.title,
+    focused: ae && ae !== document.body ? { tag: ae.tagName.toLowerCase(), label: nameOf(ae).slice(0, 60) } : null,
+    fields, files, dialogs, selected, alerts,
+    buttons: buttons.map(({ key, ...rest }) => rest),
+  };
+})"""
 
 PAGE_CONTAINS_TEXT_JS = r"""((needle) => {
   const want = (needle || '').toLowerCase();
@@ -434,34 +582,66 @@ def parse_viewport(spec):
     return (str(w), str(h))
 
 
+TRANSIENT_RE = re.compile(
+    r"Resource temporarily unavailable|no response came back|CDP command timed out|"
+    r"tab is not responding|Failed to read|os error 11", re.I)
+HUNG_TAB_RE = re.compile(r"tab is not responding|CDP command timed out", re.I)
+# Commands that only read state (safe to retry once after a transient daemon/tab hiccup).
+IDEMPOTENT = frozenset({"snapshot", "get", "tab", "wait", "screenshot", "frame", "session", "stream",
+                        "scrollintoview", "focus", "highlight", "console", "errors"})
+
+
+def is_transient_error(text):
+    return bool(TRANSIENT_RE.search(text or ""))
+
+
 class Browser:
     def __init__(self, session, ab_args):
         self.session = session
         self.ab_args = ab_args
         self.binary = os.environ.get("AGENT_BROWSER_HANDOFF_BIN", "agent-browser")
         self.last_error = ""
+        self._fail_code = ""
 
-    def run(self, *command, session=True, check=True, allow_launch=False, timeout=60):
+    def run(self, *command, session=True, check=True, allow_launch=False, timeout=60, retry=None):
+        """Run one agent-browser command; retries once on transient daemon/tab errors if it only reads."""
+        if retry is None:
+            retry = command[0] in IDEMPOTENT and not (command[0] == "tab" and len(command) > 1 and command[1] in ("new", "close"))
+        result = self._run_once(*command, session=session, check=False, allow_launch=allow_launch, timeout=timeout)
+        if result is None and retry and is_transient_error(self.last_error):
+            time.sleep(0.7)
+            result = self._run_once(*command, session=session, check=False, allow_launch=allow_launch, timeout=timeout)
+        if result is None and check:
+            err = self.last_error
+            hint = " (run: agent-browser-handoff recover)" if HUNG_TAB_RE.search(err or "") else ""
+            fail(self._fail_code or ("agent_browser_failed:" + command[0]), detail=((err or "") + hint) or None)
+        return result
+
+    def _run_once(self, *command, session=True, check=True, allow_launch=False, timeout=60):
         self.last_error = ""
+        self._fail_code = ""
         argv = [self.binary, *self.ab_args] + (["--session", self.session] if session else []) + ["--json", *command]
         try:
             proc = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.last_error = type(exc).__name__
+            self._fail_code = "agent_browser_unavailable:" + command[0]
             if check:
-                fail("agent_browser_unavailable:" + command[0], detail=self.last_error)
+                fail(self._fail_code, detail=self.last_error)
             return None
         try:
             result = json.loads(proc.stdout or "{}")
         except ValueError:
             self.last_error = (proc.stderr or proc.stdout or "").strip()[:240]
+            self._fail_code = "agent_browser_bad_output:" + command[0]
             if check:
-                fail("agent_browser_bad_output:" + command[0], detail=self.last_error or None)
+                fail(self._fail_code, detail=self.last_error or None)
             return None
         if not result.get("success", False):
             self.last_error = str(result.get("error") or proc.stderr or "").strip()[:240]
+            self._fail_code = "agent_browser_failed:" + command[0]
             if check:
-                fail("agent_browser_failed:" + command[0], detail=self.last_error or None)
+                fail(self._fail_code, detail=self.last_error or None)
             return None
         data = result.get("data") or {}
         lifecycle = data.get("lifecycle") or {}
@@ -560,7 +740,7 @@ class Browser:
         if not text:
             return True
         expr = f"{PAGE_CONTAINS_TEXT_JS}({json.dumps(text)})"
-        return bool((self.run("eval", expr, check=False) or {}).get("result"))
+        return bool((self.run("eval", expr, check=False, retry=True) or {}).get("result"))
 
     def has_selector(self, selector):
         if not selector:
@@ -569,7 +749,11 @@ class Browser:
         return bool((self.run("eval", expr, check=False) or {}).get("result"))
 
     def page_state(self):
-        return (self.run("eval", PAGE_STATE_JS, check=False) or {}).get("result") or {}
+        return (self.run("eval", PAGE_STATE_JS, check=False, retry=True) or {}).get("result") or {}
+
+    def structured_state(self, scope=""):
+        expr = f"{STATE_JS}({json.dumps(scope or '')})"
+        return (self.run("eval", expr, check=False, retry=True) or {}).get("result") or {}
 
     def wait_interactive(self, timeout=12, wait_text="", wait_selector=""):
         deadline = time.monotonic() + max(1, timeout)
@@ -577,9 +761,23 @@ class Browser:
         first_ready_at = None
         prev_sig = None
         stable_since = None
+        q_prev = None
+        q_since = None
         while time.monotonic() < deadline:
             state = self.page_state()
             busy = bool(state.get("busy"))
+            if not (wait_text or wait_selector):
+                # Generic quiet detector: document complete, no busy markers, and URL / text size /
+                # element count / loaded-resource count unchanged. Covers pages with no headings or buttons.
+                q_sig = (state.get("url"), state.get("textLen", 0), state.get("elemCount", 0), state.get("resources", 0))
+                if state and state.get("ready") == "complete" and not busy and q_sig == q_prev:
+                    q_since = q_since or time.monotonic()
+                    held = time.monotonic() - q_since
+                    if (state.get("textLen", 0) > 40 and held >= 1.0) or held >= 3.0:
+                        return state, False
+                else:
+                    q_since = None
+                q_prev = q_sig
             if wait_text or wait_selector:
                 text_ok = self.has_text(wait_text) if wait_text else True
                 sel_ok = self.has_selector(wait_selector) if wait_selector else True
@@ -762,8 +960,26 @@ def vault_save_payload(fields, name, username=""):
     return "", ""
 
 
+BRIEF = os.environ.get("AGENT_BROWSER_HANDOFF_BRIEF", "") not in ("", "0", "false")
+
+
+def brief_filter(out):
+    """Compact view: drop page-summary arrays and false flags; keep status, location and anything actionable."""
+    slim = {k: v for k, v in out.items() if k not in ("headings", "buttons", "viewport", "session", "profile")}
+    for flag in ("hasPasswordInput", "hasOtpInput"):
+        if not slim.get(flag):
+            slim.pop(flag, None)
+    if slim.get("error") is None:
+        slim.pop("error", None)
+    return slim
+
+
+def emit(out):
+    print(json.dumps(brief_filter(out) if BRIEF else out), flush=True)
+
+
 def finish(result):
-    print(json.dumps(result), flush=True)
+    emit(result)
     status = result.get("status")
     sys.exit(EXIT.get(status, 4 if status != "error" else 1))
 
@@ -1184,7 +1400,7 @@ def cmd_open(args, browser):
     else:
         data = browser.run("open", args.url, allow_launch=True)
     vp = browser.ensure_viewport(args.mobile, args.viewport)
-    should_wait = bool(args.wait or args.wait_text or args.wait_selector)
+    should_wait = bool(args.wait or args.wait_text or args.wait_selector or not args.no_wait)
     timed_out = False
     if should_wait:
         state, timed_out = browser.wait_interactive(
@@ -1209,7 +1425,7 @@ def cmd_open(args, browser):
         out["ephemeral"] = True
         out["profile"] = ephemeral_profile
     attach_snapshot(out, browser, args)
-    print(json.dumps(out), flush=True)
+    emit(out)
 
 
 def cmd_sync_profile(args, ab_args):
@@ -1239,7 +1455,7 @@ def cmd_wait(args, browser):
     out = {"status": "ready"}
     attach_post_submit(out, state, timed_out=timed_out)
     attach_snapshot(out, browser, args)
-    print(json.dumps(out), flush=True)
+    emit(out)
 
 
 def cmd_click(args, browser):
@@ -1252,7 +1468,7 @@ def cmd_click(args, browser):
     out = {"status": "clicked", "target": args.target}
     attach_post_submit(out, after, timed_out=timed_out)
     attach_snapshot(out, browser, args)
-    print(json.dumps(out), flush=True)
+    emit(out)
 
 
 def cmd_credential(args, browser):
@@ -1574,6 +1790,69 @@ def cmd_await(args, browser):
     finish(result)
 
 
+def cmd_state(args, browser):
+    browser.preflight()
+    browser.run("frame", "main", check=False)
+    st = browser.structured_state(args.scope)
+    if st.get("error"):
+        fail(st["error"], detail=args.scope or None)
+    if not st:
+        fail("state_unavailable")
+    st["status"] = "state"
+    if args.brief_fields:
+        st.pop("buttons", None)
+        st.pop("selected", None)
+    if args.snapshot_i:
+        st["snapshot"] = browser.snapshot_text(interactive=True)
+    print(json.dumps(st), flush=True)
+
+
+def cmd_download(args, browser):
+    browser.preflight()
+    dest = Path(args.path).expanduser()
+    if args.path.endswith("/") or dest.is_dir():
+        fail("download_path_is_directory", detail="pass a file path, for example /tmp/out/file.pdf")
+    dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    before = dest.stat().st_mtime if dest.exists() else None
+    for attempt in (1, 2):
+        res = browser.run("download", args.target, str(dest), check=False, timeout=args.timeout, retry=False)
+        if res is not None and dest.exists() and dest.stat().st_size > 0 and (before is None or dest.stat().st_mtime != before):
+            emit({"status": "downloaded", "path": str(dest), "bytes": dest.stat().st_size})
+            return
+        if attempt == 1 and (res is None and not is_transient_error(browser.last_error)):
+            break
+        time.sleep(0.7)
+    if res is not None and dest.exists() and dest.stat().st_size == 0:
+        fail("download_empty", detail=str(dest))
+    fail("download_failed", detail=browser.last_error or "file not written")
+
+
+def cmd_recover(args, browser):
+    """Detect a hung active tab and recover the session without closing the browser."""
+    browser.preflight()
+
+    def probe():
+        return browser.run("get", "url", check=False, timeout=12, retry=False)
+
+    if probe() is not None:
+        emit({"status": "healthy", "tabs": len(browser.tabs())})
+        return
+    tabs = browser.tabs()
+    hung = browser.active_tab() or {}
+    others = [t for t in tabs if t.get("tabId") and t.get("tabId") != hung.get("tabId") and t.get("type", "page") == "page"]
+    if hung.get("tabId"):
+        browser.run("tab", "close", hung["tabId"], check=False, timeout=15, retry=False)
+    if others:
+        browser.run("tab", others[-1]["tabId"], check=False, timeout=15, retry=False)
+    else:
+        browser.run("tab", "new", "about:blank", check=False, timeout=15, retry=False)
+    if probe() is not None:
+        active = browser.active_tab() or {}
+        emit({"status": "recovered", "closed": hung.get("tabId"), "closedUrl": hung.get("url"), "active": active.get("tabId"), "url": active.get("url")})
+        return
+    fail("unrecoverable", detail="session is not responding; ask the user before closing it (closing loses in-memory cookies)")
+
+
 def cmd_status(args):
     healthy = service_healthy()
     cfg = {}
@@ -1622,6 +1901,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--ab-args", default=os.environ.get("AGENT_BROWSER_HANDOFF_AB_ARGS", ""),
                         help="agent-browser global flags the session was launched with, as one shell-quoted string")
+    parser.add_argument("--brief", action="store_true",
+                        help="Compact JSON (drops headings/buttons arrays and false flags); also AGENT_BROWSER_HANDOFF_BRIEF=1")
     sub = parser.add_subparsers(dest="command", required=True)
 
     op = sub.add_parser("open", help="Open a URL in the persistent session sized for mobile by default")
@@ -1633,7 +1914,8 @@ def main():
                     help="Set 430x840 mobile viewport (default: on; pass --no-mobile for desktop)")
     op.add_argument("--viewport", type=parse_viewport, default=None,
                     help="Explicit viewport WxH (e.g. 1280x800; overrides --mobile)")
-    op.add_argument("--wait", action="store_true", help="Wait until interactive content renders and stabilizes")
+    op.add_argument("--wait", action="store_true", help="Wait until the page is interactive and quiet (this is the default)")
+    op.add_argument("--no-wait", action="store_true", help="Return right after navigation without waiting for the page to settle")
     op.add_argument("--wait-text", default="", help="Wait until this text appears on the page (implies --wait)")
     op.add_argument("--wait-selector", default="", help="Wait until this CSS selector is visible (implies --wait)")
     op.add_argument("--snapshot", action="store_true", help="Include full accessibility snapshot in JSON output")
@@ -1723,7 +2005,23 @@ def main():
     aw.add_argument("--snapshot-i", action="store_true", help="Include interactive (-i) snapshot with @refs in JSON output")
     aw.add_argument("--timeout", type=int, default=600)
 
+    stt = sub.add_parser("state", help="Structured page state: form fields with values (passwords redacted), files, dialogs, selected tokens, alerts")
+    stt.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    stt.add_argument("--scope", default="", help="CSS selector to limit the report to one region (adds its visible text)")
+    stt.add_argument("--brief-fields", action="store_true", help="Omit buttons and selected tokens")
+    stt.add_argument("--snapshot-i", action="store_true", help="Also include the interactive snapshot")
+
+    dl = sub.add_parser("download", help="Click/open TARGET and save the download to PATH (creates the folder, verifies the file)")
+    dl.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    dl.add_argument("target", help="Element ref or CSS selector that triggers the download")
+    dl.add_argument("path", help="Destination file path")
+    dl.add_argument("--timeout", type=int, default=60)
+
+    rc = sub.add_parser("recover", help="Recover a hung or unresponsive active tab without closing the browser session")
+    rc.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+
     wt = sub.add_parser("wait", help="Wait for an SPA page, redirect, text, or out-of-band approval change")
+    wt.add_argument("--stable", action="store_true", help="Wait until the page is complete and quiet (this is the default with no other flag)")
     wt.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
     wt.add_argument("--from-url", default="", help="Wait until the URL changes away from this URL and UI renders")
     wt.add_argument("--until-change", action="store_true",
@@ -1745,7 +2043,12 @@ def main():
     st = sub.add_parser("status", help="Show relay health, tailnet URL, persistent profile status, active sessions, and optional tab list")
     st.add_argument("--session", default="", help="Also list tabs for this session")
 
+    if "--brief" in sys.argv[1:]:
+        sys.argv.remove("--brief")
+        os.environ["AGENT_BROWSER_HANDOFF_BRIEF"] = "1"
     args = parser.parse_args()
+    global BRIEF
+    BRIEF = BRIEF or args.brief
     if args.command == "status":
         cmd_status(args)
         return
@@ -1760,6 +2063,15 @@ def main():
         return
     if args.command == "wait":
         cmd_wait(args, browser)
+        return
+    if args.command == "state":
+        cmd_state(args, browser)
+        return
+    if args.command == "download":
+        cmd_download(args, browser)
+        return
+    if args.command == "recover":
+        cmd_recover(args, browser)
         return
     if args.command == "click":
         cmd_click(args, browser)
