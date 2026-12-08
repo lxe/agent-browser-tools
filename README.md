@@ -56,11 +56,13 @@ npx --yes skills add lxe/agent-browser-tools -g -a '*' -s agent-browser -y
 
 ### Example `~/.agent-browser/config.json`
 
+The default is **headless** (no desktop window). Opt in to a visible window per run with `AGENT_BROWSER_HEADED=1` or `agent-browser-handoff --ab-args "--headed" open ...`.
+
 Point stock `agent-browser` at your Chromium/Chrome/Helium binary, default session `main`, and a dedicated persistent profile directory:
 
 ```json
 {
-  "headed": true,
+  "headed": false,
   "session": "main",
   "executablePath": "/usr/bin/helium-browser",
   "profile": "/home/YOU/.agent-browser/profiles/helium-agent"

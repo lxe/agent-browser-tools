@@ -10,7 +10,7 @@ Fast browser CLI (`agent-browser`) paired with the encrypted credential vault (`
 
 ## Browser setup & persistent session model
 
-- **Default browser (long-lived persistent session):** Headed Chromium/Chrome/Helium running directly on a dedicated persistent profile configured in `~/.agent-browser/config.json` (e.g. `~/.agent-browser/profiles/helium-agent`, `430×840` mobile viewport), always CDP-ready without desktop approval prompts while leaving running desktop browser windows untouched.
+- **Default browser (long-lived persistent session):** **Headless by default** (never opens a desktop window) — pass `AGENT_BROWSER_HEADED=1` (or `--ab-args "--headed"`) only when the user explicitly asks for a visible window. Chromium/Chrome/Helium running directly on a dedicated persistent profile configured in `~/.agent-browser/config.json` (e.g. `~/.agent-browser/profiles/helium-agent`, `430×840` mobile viewport), always CDP-ready without desktop approval prompts while leaving running desktop browser windows untouched.
 - **Persistent session & state preservation (DO NOT `close`!):**
   - Both disk state (cookies, `localStorage`, `IndexedDB`, 2FA trusted-device tokens) **and in-memory session cookies** (such as bank or SSO portal sessions) are meant to persist across turns and tasks.
   - **Use the shared persistent session `--session main`** (the default for `agent-browser-handoff` when `--session` is omitted) and open additional sites in new tabs (`--new-tab`):
