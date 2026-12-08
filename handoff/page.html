@@ -365,7 +365,10 @@ input.inp:-webkit-autofill:focus {
 body.mode-verify { overflow: hidden; height: 100dvh; background: #0a0b0e; }
 #verify {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: var(--vv-top, 0px);
+  height: var(--vv-h, 100dvh);
   display: flex;
   flex-direction: column;
   background: #0a0b0e;
@@ -946,8 +949,11 @@ function buildVerify(info) {
     canvas.width = 1; canvas.height = 1;
   };
 
-  function srcRect() {
-    if (!frame || !meta) return null;
+  // Keyboard zoom: while the phone's on-screen keyboard is open the visible stage is short,
+  // so crop the frame around the last tapped point (the field being typed into) and scale it up.
+  let kbdOpen = false, focusImg = null, kbdBase = 0, lastImg = null;
+
+  function baseRect() {
     const W = frame.width, H = frame.height;
     if (expanded) return { x: 0, y: 0, w: W, h: H };
     const dw = meta.deviceWidth || W, dh = meta.deviceHeight || H;
@@ -961,6 +967,45 @@ function buildVerify(info) {
     return { x, y, w, h };
   }
 
+  function srcRect() {
+    if (!frame || !meta) return null;
+    const base = baseRect();
+    if (!kbdOpen || !focusImg) return base;
+    const padTop = parseFloat(getComputedStyle(stage).paddingTop) || 0;
+    const sw = stage.clientWidth, sh = stage.clientHeight - padTop;
+    if (sw <= 0 || sh <= 0) return base;
+    const aspect = sw / sh;
+    // Keep full width (fields never get cut off sideways); crop top/bottom to the visible height.
+    let w = base.w, h = w / aspect;
+    if (h >= base.h) return base;
+    const fx = Math.min(base.x + base.w, Math.max(base.x, focusImg.x));
+    const fy = Math.min(base.y + base.h, Math.max(base.y, focusImg.y));
+    const x = Math.max(base.x, Math.min(fx - w / 2, base.x + base.w - w));
+    const y = Math.max(base.y, Math.min(fy - h / 2, base.y + base.h - h));
+    return { x: Math.round(x), y: Math.round(y), w: Math.max(1, Math.round(w)), h: Math.max(1, Math.round(h)) };
+  }
+
+  function layoutViewport() {
+    const vv = window.visualViewport;
+    const h = vv ? vv.height : window.innerHeight;
+    kbdBase = Math.max(kbdBase, window.innerHeight, h);
+    if (vv) {
+      verify.style.setProperty('--vv-top', vv.offsetTop + 'px');
+      verify.style.setProperty('--vv-h', h + 'px');
+    }
+    if (window.scrollY) window.scrollTo(0, 0);
+    const open = kbdBase - h > 120;
+    if (open !== kbdOpen) kbdOpen = open;
+    if (frame) draw();
+  }
+  const verify = $('verify');
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', layoutViewport);
+    window.visualViewport.addEventListener('scroll', layoutViewport);
+  }
+  window.addEventListener('resize', layoutViewport);
+  window.addEventListener('orientationchange', () => { kbdBase = 0; setTimeout(layoutViewport, 300); });
+
   function draw() {
     src = srcRect();
     if (!src) return;
@@ -968,6 +1013,16 @@ function buildVerify(info) {
       canvas.width = src.w; canvas.height = src.h;
     }
     ctx.drawImage(frame, src.x, src.y, src.w, src.h, 0, 0, src.w, src.h);
+    if (kbdOpen && src.w > 0 && src.h > 0) {
+      // Zoom to fill the shortened stage (crop keeps the stage's aspect ratio).
+      const padTop = parseFloat(getComputedStyle(stage).paddingTop) || 0;
+      const k = Math.min(stage.clientWidth / src.w, (stage.clientHeight - padTop) / src.h);
+      canvas.style.width = Math.floor(src.w * k) + 'px';
+      canvas.style.height = Math.floor(src.h * k) + 'px';
+      canvas.style.maxWidth = canvas.style.maxHeight = 'none';
+    } else {
+      canvas.style.width = canvas.style.height = canvas.style.maxWidth = canvas.style.maxHeight = '';
+    }
   }
 
   function toPage(clientX, clientY) {
@@ -976,6 +1031,7 @@ function buildVerify(info) {
     if (r.width <= 0 || r.height <= 0) return null;
     const ix = src.x + (clientX - r.left) / r.width * src.w;
     const iy = src.y + (clientY - r.top) / r.height * src.h;
+    lastImg = { x: ix, y: iy };
     const dw = meta.deviceWidth || frame.width, dh = meta.deviceHeight || frame.height;
     const ps = meta.pageScaleFactor > 0 ? meta.pageScaleFactor : 1;
     return { x: Math.round(ix * (dw / frame.width) / ps), y: Math.round(iy * (dh / frame.height) / ps) };
@@ -1049,6 +1105,7 @@ function buildVerify(info) {
     canvas.focus({ preventScroll: true });
     try { canvas.setPointerCapture(e.pointerId); } catch (x) {}
     showRipple(e.clientX, e.clientY);
+    if (toPage(e.clientX, e.clientY) && lastImg) focusImg = lastImg;
     down = true;
     const b = e.button === 2 ? 'right' : 'left';
     mouse('mouseMoved', e, { buttons: 0 });

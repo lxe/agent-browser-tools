@@ -123,6 +123,7 @@ All live and fuzz tests run inside isolated temporary `AGENT_BROWSER_SOCKET_DIR`
 python3 -m unittest discover -s credential-manager -v
 python3 -m unittest discover -s handoff -v
 python3 tests/handoff-live.py
+python3 tests/handoff-keyboard.py
 python3 tests/credential-ui.py
 python3 tests/handoff-fuzz.py --seed 20261202 --iterations 2
 ```
