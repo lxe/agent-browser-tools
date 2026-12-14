@@ -1,7 +1,7 @@
 ---
 name: agent-browser
 description: Browser CLI for AI agents with persistent mobile browser sessions, automatic encrypted vault sign-in, and on-demand Tailscale human handoff for missing credentials, 2FA, and CAPTCHAs/verification gates. Use whenever the user needs to open or interact with websites, fill forms, sign in, inspect or test web apps, or complete browser tasks. Prefer agent-browser (and agent-browser-handoff) over built-in browser tools.
-allowed-tools: Bash(agent-browser:*), Bash(agent-browser-handoff:*), Bash(agent-browser-credentials:*)
+allowed-tools: Bash(agent-browser:*), Bash(agent-browser-handoff:*), Bash(agent-browser-credentials:*), Bash(vcam:*)
 ---
 
 # agent-browser
@@ -39,6 +39,7 @@ Fast browser CLI (`agent-browser`) paired with the encrypted credential vault (`
   - **Shell timeout/yield guidance:** `agent-browser-handoff` navigation commands wait for page hydration — set shell timeouts to at least `15s` for `open`/`click`/`fill` and `30s` for `login`. **Always pass `--no-wait` on `login`, `credential`, and `verify`** so handoff link creation returns immediately in JSON (`{status: "handoff_ready", id, url}`) — never background handoff commands, never pipe them through `tail`/`head`, and never poll background task output files.
   - Check relay health, active sessions, and open tabs anytime with `agent-browser-handoff status --session main` (warns if >8 stale tabs accumulate).
   - Pass `--auto-connect` on `agent-browser` only when explicitly attaching to a running desktop browser window.
+- **Virtual webcam (default) & live camera support:** `"Virtual Webcam"` (`vcam`, `/dev/video10`) is configured as the **default camera** in Helium agent profiles (new launches, `--ephemeral`, and `sync-profile`). When a site needs a webcam photo, ask the user which photo on the machine they want presented (or browse local images with `agent-browser-handoff camera --images [DIR] --query TEXT` / `vcam images` / `vcam-mcp`'s `list_available_images`), point the virtual webcam to it with `agent-browser-handoff camera --set-image /path/to/photo.jpg [--fit contain|cover|stretch] [--rotate 0|90|180|270] [--flip-h]` (or `vcam set ...` / `set_camera_image`), and clear back to black afterward with `agent-browser-handoff camera --clear` (or `vcam clear`). `agent-browser-handoff camera` reports the active site's permission, camera policy, available inputs, and current `vcam` status without opening video. For an authorized camera request, `agent-browser-handoff camera --grant https://example.com --seconds 300` holds temporary access for that exact active origin while the process is running. A separate `agent-browser-handoff camera --test https://example.com` verifies `"Virtual Webcam"` by default (pass `--device Lumina` to test another camera). If a real phone camera is needed instead, `camera --phone https://example.com/login --qr login.png` can share a public login page without cookies or verification tokens.
 - **Core CLI reference:** Load full command details when needed with `agent-browser skills get core` (or specialized skills like `electron`, `slack`, `dogfood`).
 
 ## Authentication workflow (Autofill → Vault → Tailnet handoff)

@@ -18,6 +18,7 @@ verification proxy):
   agent-browser-handoff state [--session main] [--scope CSS]
   agent-browser-handoff download [--session main] TARGET PATH
   agent-browser-handoff recover [--session main]
+  agent-browser-handoff camera [--session main] [--grant ORIGIN [--seconds N] | --test ORIGIN [--device NAME] | --set-image PATH_OR_URL | --images [DIR] | --clear | --phone LOGIN_URL --qr PNG]
   agent-browser-handoff status [--session main]
 """
 import argparse
@@ -63,6 +64,7 @@ ENV_SECRET_RE = re.compile(r"PASSWORD|SECRET|TOKEN|KEY|HEADERS|CREDENTIAL")
 MOBILE_VIEWPORT = ("430", "840")
 DEFAULT_SESSION = "main"
 DEFAULT_PERSISTENT_PROFILE = Path.home() / ".agent-browser" / "profiles" / "helium-agent"
+DEFAULT_VIRTUAL_CAMERA = os.environ.get("AGENT_BROWSER_DEFAULT_CAMERA", "Virtual Webcam")
 PROFILE_EXCLUDE_DIRS = frozenset({
     "Cache", "Code Cache", "GPUCache", "Service Worker", "blob_storage",
     "File System", "GCM Store", "optimization_guide", "ShaderCache",
@@ -1228,6 +1230,75 @@ def resolve_sync_source(spec):
     return base, prof
 
 
+def ensure_default_camera_pref(profile_default_dir, preferred=DEFAULT_VIRTUAL_CAMERA):
+    """Put the virtual webcam first in Chromium/Helium's video_input preference ranking.
+
+    Only call on an unlocked or newly-cloned profile's Default directory.
+    """
+    if not preferred:
+        return False
+    prefs = Path(profile_default_dir) / "Preferences"
+    data = {}
+    if prefs.is_file():
+        try:
+            loaded = json.loads(prefs.read_text())
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            return False
+    media = data.setdefault("media", {})
+    if not isinstance(media, dict):
+        media = {}
+        data["media"] = media
+    video_input = media.setdefault("video_input", {})
+    if not isinstance(video_input, dict):
+        video_input = {}
+        media["video_input"] = video_input
+    ranking = video_input.get("user_preference_ranking")
+    if not isinstance(ranking, list):
+        ranking = []
+    if ranking and ranking[0] == preferred:
+        return False
+    new_ranking = [preferred] + [item for item in ranking if item != preferred]
+    video_input["user_preference_ranking"] = new_ranking
+    prefs.parent.mkdir(parents=True, exist_ok=True)
+    prefs.write_text(json.dumps(data))
+    return True
+
+
+def ensure_vcam_running():
+    """Best-effort ensure the vcam virtual webcam daemon is active before Helium probes cameras."""
+    vcam_bin = shutil.which("vcam")
+    if not vcam_bin:
+        return None
+    try:
+        st = subprocess.run([vcam_bin, "status", "--json"], capture_output=True, text=True, timeout=3, check=False)
+        if st.returncode == 0:
+            info = json.loads(st.stdout)
+            if info.get("running"):
+                return info
+        start = subprocess.run([vcam_bin, "start", "--restore", "--json"], capture_output=True, text=True, timeout=8, check=False)
+        if start.returncode == 0:
+            return json.loads(start.stdout)
+    except Exception:
+        return None
+    return None
+
+
+def vcam_status_info():
+    """Best-effort fetch current vcam status JSON without launching anything."""
+    vcam_bin = shutil.which("vcam")
+    if not vcam_bin:
+        return None
+    try:
+        st = subprocess.run([vcam_bin, "status", "--json"], capture_output=True, text=True, timeout=3, check=False)
+        if st.returncode == 0:
+            return json.loads(st.stdout)
+    except Exception:
+        return None
+    return None
+
+
 def copy_profile_tree(src_base, src_prof, dst_dir):
     dst = Path(dst_dir)
     dst.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -1280,6 +1351,10 @@ def copy_profile_tree(src_base, src_prof, dst_dir):
                 prefs.write_text(json.dumps(data))
         except Exception:
             pass
+    try:
+        ensure_default_camera_pref(dst_root)
+    except Exception:
+        pass
     return files, total_bytes
 
 
@@ -1370,6 +1445,7 @@ def prepare_launch_profile(args, browser):
         return None
     persistent = configured_persistent_profile(browser.ab_args)
     if getattr(args, "ephemeral", False):
+        ensure_vcam_running()
         src = persistent or DEFAULT_PERSISTENT_PROFILE
         tmp = clone_ephemeral_from_persistent(src)
         browser.ab_args = [*browser.ab_args, "--profile", str(tmp)]
@@ -1386,6 +1462,11 @@ def prepare_launch_profile(args, browser):
                 "hint": "Reuse the active persistent session (--new-tab) instead of closing it (closing clears in-memory session cookies), or pass --ephemeral to clone the persistent agent profile.",
             }), flush=True)
             sys.exit(1)
+        ensure_vcam_running()
+        try:
+            ensure_default_camera_pref(Path(persistent) / "Default")
+        except Exception:
+            pass
     return None
 
 
@@ -1853,6 +1934,254 @@ def cmd_recover(args, browser):
     fail("unrecoverable", detail="session is not responding; ask the user before closing it (closing loses in-memory cookies)")
 
 
+# Camera operations use a separate world in the active page. Do not collect
+# images, persistent device identifiers, the document URL, or microphone data.
+CAMERA_INFO_JS = r"""(async () => {
+  const result = {origin: location.origin, secure: isSecureContext,
+    policy: (document.permissionsPolicy || document.featurePolicy)?.allowsFeature('camera') ?? null,
+    permission: 'unknown', videoInputs: null, cameras: [], delegatedFrames: []};
+  try {
+    result.permission = (await navigator.permissions.query({name:'camera'})).state;
+  } catch {}
+  for (const el of document.querySelectorAll('iframe[allow]')) {
+    if (!/(^|;)\s*camera(\s|;|$)/.test(el.allow)) continue;
+    try {
+      result.delegatedFrames.push({origin:new URL(el.src).origin,
+        policy:el.featurePolicy?.allowsFeature('camera') ?? null});
+    } catch {}
+  }
+  if (navigator.mediaDevices && document.visibilityState === 'visible') {
+    try {
+      const inputs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      result.videoInputs = inputs.length;
+      result.cameras = inputs.map(d => d.label || null);
+    } catch (e) { result.deviceError = e.name; }
+  } else if (document.visibilityState !== 'visible') {
+    result.deviceError = 'hidden_tab';
+  }
+  return result;
+})()"""
+
+CAMERA_TEST_JS = r"""(async () => {
+  let stream;
+  try {
+    if ((await navigator.permissions.query({name:'camera'})).state !== 'granted')
+      return {ok:false, error:'permission_required'};
+    const name = CAMERA_NAME;
+    let video = true;
+    if (name) {
+      const inputs = (await navigator.mediaDevices.enumerateDevices())
+        .filter(d => d.kind === 'videoinput' && d.label.toLowerCase().includes(name.toLowerCase()));
+      if (inputs.length !== 1) return {ok:false, error:'expected_one_matching_camera'};
+      video = {deviceId:{exact:inputs[0].deviceId}};
+    }
+    stream = await navigator.mediaDevices.getUserMedia({video, audio:false});
+    const track = stream.getVideoTracks()[0];
+    const {width,height,frameRate} = track.getSettings();
+    return {ok:track.readyState === 'live', camera:track.label, width,height,frameRate};
+  } catch (e) { return {ok:false,error:e.name}; }
+  finally { stream?.getTracks().forEach(t => t.stop()); }
+})()"""
+
+
+def validate_camera_origin(requested, current):
+    """Only operate on an explicitly named top-level, secure origin."""
+    if not requested or requested not in (current, current + "/"):
+        raise ValueError("camera_origin_mismatch")
+    if current == "null" or not (current.startswith("https://") or is_loopback_http(current)):
+        raise ValueError("camera_requires_secure_origin")
+    if current != origin_from_url(current):
+        raise ValueError("camera_origin_mismatch")
+
+
+def camera_diagnosis(info):
+    if not info["secure"]:
+        return "insecure_context"
+    if info["policy"] is False:
+        return "blocked_by_page_policy"
+    if info["permission"] == "denied":
+        return "permission_denied"
+    if info["videoInputs"] is None:
+        return "devices_unavailable"
+    if not info["videoInputs"]:
+        return "no_video_input"
+    if info["permission"] != "granted":
+        return "permission_required"
+    return "camera_available"
+
+
+async def camera_status(cdp, args):
+    tree = await cdp.call("Page.getFrameTree")
+    frame = tree["frameTree"]["frame"]
+    world = await cdp.call("Page.createIsolatedWorld", {
+        "frameId": frame["id"], "worldName": "agent-browser-camera",
+    })
+
+    async def evaluate(expression):
+        result = await cdp.call("Runtime.evaluate", {
+            "expression": expression, "contextId": world["executionContextId"],
+            "returnByValue": True, "awaitPromise": True,
+        })
+        if "exceptionDetails" in result or "value" not in result.get("result", {}):
+            raise ValueError("camera_probe_failed")
+        return result["result"]["value"]
+
+    info = await evaluate(CAMERA_INFO_JS)
+    requested = args.grant if args.grant is not None else args.test
+    if requested is not None:
+        validate_camera_origin(requested, info["origin"])
+        if not info["secure"]:
+            raise ValueError("camera_requires_secure_origin")
+    if args.phone:
+        info["phoneUrl"] = phone_camera_url(args.phone, info["origin"])
+    if args.grant and info["permission"] != "granted":
+        if info["policy"] is False or info["permission"] != "prompt":
+            raise ValueError("camera_policy_or_site_blocked")
+        params = {"permission": {"name": "camera"}, "setting": "granted", "origin": info["origin"]}
+        context = (await cdp.call("Target.getTargetInfo"))["targetInfo"].get("browserContextId")
+        if context:
+            params["browserContextId"] = context
+        await cdp.call("Browser.setPermission", params, root=True)
+        info = await evaluate(CAMERA_INFO_JS)
+        if info["permission"] != "granted":
+            raise ValueError("camera_permission_not_applied")
+        info["temporaryGrant"] = True
+    info["diagnosis"] = camera_diagnosis(info)
+    if args.test:
+        if info["diagnosis"] != "camera_available":
+            info["test"] = {"ok": False, "error": info["diagnosis"]}
+        else:
+            target_device = args.device
+            if not target_device and DEFAULT_VIRTUAL_CAMERA in (info.get("cameras") or []):
+                target_device = DEFAULT_VIRTUAL_CAMERA
+            info["test"] = await evaluate(CAMERA_TEST_JS.replace("CAMERA_NAME", json.dumps(target_device)))
+    return info
+
+
+async def hold_camera_grant(cdp, info, seconds):
+    """Chromium releases its override on CDP detach. Limit the grant to this visit."""
+    emit({"status": "grant_active", "seconds": seconds, **info})
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        await asyncio.sleep(min(1, max(0, deadline - time.monotonic())))
+        tree = await cdp.call("Page.getFrameTree", timeout=3)
+        frame = tree["frameTree"]["frame"]
+        if frame.get("securityOrigin") != info["origin"]:
+            return "origin_changed"
+    return "expired"
+
+
+def phone_camera_url(url, origin):
+    # Hand off only a public landing page, never a browser session or verification token.
+    if not origin.startswith("https://") or origin != origin_from_url(origin):
+        raise ValueError("camera_phone_requires_https")
+    if url not in {origin + path for path in ("", "/", "/login", "/login/", "/signin", "/sign-in")}:
+        raise ValueError("camera_phone_requires_same_origin_public_login")
+    return url
+
+
+def write_camera_qr(url, path):
+    if not shutil.which("qrencode"):
+        fail("qrencode_not_installed")
+    try:
+        image = subprocess.run(["qrencode", "-t", "PNG", "-o", "-", "-s", "7"],
+                               input=url.encode(), capture_output=True, check=True, timeout=5)
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+            out.write(image.stdout)
+    except FileExistsError:
+        fail("camera_qr_destination_exists")
+    except (OSError, subprocess.SubprocessError):
+        fail("camera_qr_failed")
+
+
+def _run_vcam_cmd(vcam_args, timeout=30):
+    vcam_bin = shutil.which("vcam")
+    if not vcam_bin:
+        fail("vcam_not_installed", detail="Install the vcam virtual webcam CLI and put it on PATH first")
+    res = subprocess.run([vcam_bin, *vcam_args], capture_output=True, text=True, timeout=timeout, check=False)
+    if res.returncode != 0:
+        fail("vcam_failed", detail=(res.stderr or res.stdout or "").strip())
+    try:
+        return json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {"raw": res.stdout.strip()}
+
+
+def cmd_camera(args, browser):
+    if getattr(args, "set_image", None):
+        cmd = ["set", args.set_image, "--fit", getattr(args, "fit", "contain"), "--rotate", str(getattr(args, "rotate", 0)), "--json"]
+        if getattr(args, "flip_h", False):
+            cmd.append("--flip-h")
+        data = _run_vcam_cmd(cmd, timeout=30)
+        emit({"status": "ok", "virtualCamera": data})
+        return
+    if getattr(args, "clear_camera", False):
+        data = _run_vcam_cmd(["clear", "--json"], timeout=15)
+        emit({"status": "ok", "virtualCamera": data})
+        return
+    if getattr(args, "list_images", None) is not None:
+        cmd = ["images"]
+        if args.list_images:
+            cmd.append(args.list_images)
+        if getattr(args, "query", ""):
+            cmd.extend(["--query", args.query])
+        cmd.append("--json")
+        data = _run_vcam_cmd(cmd, timeout=15)
+        emit({"status": "ok", "images": data})
+        return
+
+    if args.qr and not args.phone:
+        fail("camera_qr_requires_phone")
+
+    if args.seconds is not None and (not args.grant or not 1 <= args.seconds <= 1800):
+        fail("camera_grant_seconds_require_1_to_1800")
+    if args.device and not args.test:
+        fail("camera_device_requires_test")
+    if cdp_bridge is None:
+        fail("cdp_bridge_unavailable")
+    if args.grant or args.test:
+        ensure_vcam_running()
+    browser.preflight()
+    target, ws = browser.active_target(), browser.cdp_url()
+    if not target or not ws:
+        fail("cdp_unavailable")
+
+    async def run():
+        async with cdp_bridge.Cdp(ws, target) as cdp:
+            info = await camera_status(cdp, args)
+            if info.get("temporaryGrant"):
+                reason = await hold_camera_grant(cdp, info, args.seconds or 300)
+                return {"status": "grant_released", "reason": reason, "origin": info["origin"]}
+            return info
+
+    try:
+        info = asyncio.run(run())
+    except KeyboardInterrupt:
+        emit({"status": "interrupted"})
+        sys.exit(130)
+    except ValueError as exc:
+        fail(str(exc) if str(exc).startswith("camera_") else "camera_probe_failed")
+    except (cdp_bridge.CdpError, OSError, asyncio.TimeoutError, cdp_bridge.aiohttp.ClientError):
+        fail("camera_cdp_failed")
+    if info.get("status") == "grant_released":
+        emit(info)
+        return
+    if sys.platform.startswith("linux"):
+        info["linuxVideoNodes"] = [{"path": str(p), "accessible": os.access(p, os.R_OK | os.W_OK)}
+                                   for p in sorted(Path("/dev").glob("video[0-9]*")) if p.is_char_device()]
+    vcam_info = vcam_status_info()
+    if vcam_info is not None:
+        info["virtualCamera"] = vcam_info
+        info["defaultVirtualCamera"] = DEFAULT_VIRTUAL_CAMERA
+    if args.qr:
+        write_camera_qr(info["phoneUrl"], args.qr)
+        info["qr"] = str(args.qr)
+    if args.test and not info["test"]["ok"]:
+        emit({"status": "error", **info})
+        sys.exit(1)
+    emit({"status": "ok", **info})
+
+
 def cmd_status(args):
     healthy = service_healthy()
     cfg = {}
@@ -2040,6 +2369,23 @@ def main():
     sp.add_argument("--to", default="", help="Target persistent profile directory (default: configured persistent profile)")
     sp.add_argument("--dry-run", action="store_true", help="Report source/target status without modifying files")
 
+    cam = sub.add_parser("camera", help="Inspect camera access or control the default Virtual Webcam (vcam)")
+    cam.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    action = cam.add_mutually_exclusive_group()
+    action.add_argument("--grant", metavar="ORIGIN", help="Hold a temporary camera grant for this origin until timeout, navigation away, or Ctrl-C")
+    cam.add_argument("--seconds", type=int, help="Hold --grant for 1–1800 seconds (default 300)")
+    action.add_argument("--test", metavar="ORIGIN", help="Open an authorized live video track briefly (defaults to Virtual Webcam if available), then stop it")
+    action.add_argument("--set-image", metavar="PATH_OR_URL", help="Point the default Virtual Webcam (vcam) to any local image file or URL")
+    action.add_argument("--images", dest="list_images", nargs="?", const="", default=None, metavar="DIR", help="List recent local image files on the machine (optional DIR)")
+    action.add_argument("--clear", dest="clear_camera", action="store_true", help="Clear the Virtual Webcam feed to solid black")
+    action.add_argument("--phone", metavar="LOGIN_URL", help="Return a public HTTPS home or login link for the active site, without browser state")
+    cam.add_argument("--qr", type=Path, metavar="PNG", help="With --phone, write a new QR image using local qrencode")
+    cam.add_argument("--device", default="", metavar="NAME", help="With --test, require one matching camera label (defaults to Virtual Webcam when present)")
+    cam.add_argument("--query", default="", help="With --images, filter image filenames/paths by substring")
+    cam.add_argument("--fit", choices=("contain", "cover", "stretch"), default="contain", help="With --set-image, how to fit the image")
+    cam.add_argument("--rotate", type=int, default=0, help="With --set-image, clockwise rotation degrees")
+    cam.add_argument("--flip-h", action="store_true", help="With --set-image, mirror image horizontally")
+
     st = sub.add_parser("status", help="Show relay health, tailnet URL, persistent profile status, active sessions, and optional tab list")
     st.add_argument("--session", default="", help="Also list tabs for this session")
 
@@ -2058,6 +2404,9 @@ def main():
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", args.session):
         fail("invalid_session")
     browser = Browser(args.session, shlex.split(args.ab_args))
+    if args.command == "camera":
+        cmd_camera(args, browser)
+        return
     if args.command == "open":
         cmd_open(args, browser)
         return

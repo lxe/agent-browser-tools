@@ -119,6 +119,49 @@ agent-browser-credentials --manage
 agent-browser-handoff sync-profile --dry-run
 ```
 
+## Camera access & default Virtual Webcam (`vcam`)
+
+`agent-browser-handoff` configures `"Virtual Webcam"` (`vcam`, `/dev/video10`) as the default camera in the persistent and ephemeral Helium agent profiles (`media.video_input.user_preference_ranking`) and ensures `vcam` is running before launching or probing cameras.
+
+Use `agent-browser-handoff camera` to inspect the active tab and current `vcam` image source. It reports the page's camera permission and policy, video inputs visible to Helium, frames with explicit camera delegation, Linux video device nodes, and `virtualCamera` status.
+
+To present any image from the machine to `"Virtual Webcam"` (without interrupting active streams):
+
+```sh
+# Browse recent local images on the machine
+agent-browser-handoff camera --images ~/Pictures --query headshot
+
+# Point Virtual Webcam to an image (or use `vcam set /path/to/photo.jpg`)
+agent-browser-handoff camera --set-image /path/to/photo.jpg --fit contain
+
+# Clear back to black
+agent-browser-handoff camera --clear
+```
+
+To allow live capture on a trusted site, use its exact HTTPS origin. In one terminal, run:
+
+```sh
+agent-browser-handoff camera --grant https://example.com --seconds 300
+```
+
+Keep that process running during capture. It grants camera access to the site, including other tabs of that origin and frames the site authorizes. Microphone permission stays unchanged. The temporary override ends when the timer expires, the page leaves the origin, or you press Ctrl-C. A pre-existing permission is left alone. If a site is already blocked, review your browser settings.
+
+In a second terminal, verify the camera (defaults to `"Virtual Webcam"` when present, or pass `--device Lumina` to test another camera):
+
+```sh
+agent-browser-handoff camera --test https://example.com
+```
+
+The test requires permission, opens one live video track and stops it immediately. It reports the track's name, dimensions and frame rate without saving frames. Device matching applies only to this test. Choose the desired camera in the site or browser for the actual session.
+
+If the host has no camera, the remote-control relay cannot forward a phone camera. Open the site's public sign-in page directly on your phone. You can make a QR code locally with `qrencode`:
+
+```sh
+agent-browser-handoff camera --phone https://example.com/login --qr login.png
+```
+
+The phone link is restricted to the active HTTPS origin's home or login page. It carries no login credentials, session state or verification links. Sign in again on the phone.
+
 ## Headed browsers off-screen (optional)
 
 Some sites flag headless browsers even when a human solves the CAPTCHA. `agent-browser-display` lets you run a normal **headed** browser on your real GPU without it ever appearing on your desktop. It starts a private headless `sway` on its own Wayland socket with no input devices, so the window cannot show up on your screen, take focus, or receive your keyboard and mouse. Your desktop compositor is never touched (no `hyprctl`, no outputs, no window rules).
