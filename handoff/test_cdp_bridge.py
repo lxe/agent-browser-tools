@@ -71,6 +71,31 @@ class CdpBridgeTests(unittest.TestCase):
                                          "hasPasswordInput": False, "hasOtpInput": True, "error": None})
         self.assertEqual(slim, {"status": "clicked", "url": "u", "hasOtpInput": True})
 
+    def test_headed_detection_and_natural_viewport(self):
+        import json, os, tempfile
+        with tempfile.TemporaryDirectory() as d:
+            cfg = Path(d) / "c.json"
+            cfg.write_text(json.dumps({"headed": True}))
+            old = os.environ.pop("AGENT_BROWSER_HEADED", None)
+            try:
+                self.assertTrue(handoff_cli.configured_headed(["--config", str(cfg)]))
+                cfg.write_text(json.dumps({"headed": False}))
+                self.assertFalse(handoff_cli.configured_headed(["--config", str(cfg)]))
+                self.assertTrue(handoff_cli.configured_headed(["--config", str(cfg), "--headed"]))
+                os.environ["AGENT_BROWSER_HEADED"] = "1"
+                self.assertTrue(handoff_cli.configured_headed(["--config", str(cfg)]))
+                # headed browsers never emulate a viewport, even when one is requested
+                calls = []
+                b = handoff_cli.Browser("s", ["--config", str(cfg)])
+                b.run = lambda *a, **k: calls.append(a) or {}
+                b.reset_viewport = lambda: None
+                self.assertEqual(b.ensure_viewport(True, ("1280", "800")), "natural")
+                self.assertFalse([c for c in calls if c[:2] == ("set", "viewport")])
+            finally:
+                os.environ.pop("AGENT_BROWSER_HEADED", None)
+                if old is not None:
+                    os.environ["AGENT_BROWSER_HEADED"] = old
+
     def test_vault_save_payload(self):
         two_fields = [
             {"target": "@e1", "label": "Email", "kind": "email"},

@@ -668,7 +668,25 @@ class Browser:
             fail("browser_not_connected")
         return status
 
+    def reset_viewport(self):
+        """Drop any forced viewport so a headed browser reports its real window geometry."""
+        if cdp_bridge is None:
+            return None
+        target_id = self.active_target()
+        cdp_ws = self.cdp_url()
+        if not target_id or not cdp_ws:
+            return None
+        try:
+            raw = asyncio.run(cdp_bridge.cdp_clear_emulation(cdp_ws, target_id))
+            return json.loads(raw) if raw else None
+        except Exception:
+            return None
+
     def ensure_viewport(self, mobile, viewport=None):
+        # Headed browsers always use the natural window geometry: no emulation, no per-page resizing.
+        if configured_headed(self.ab_args) and not os.environ.get("AGENT_BROWSER_HANDOFF_FORCE_VIEWPORT"):
+            self.reset_viewport()
+            return "natural"
         if viewport:
             self.run("set", "viewport", str(viewport[0]), str(viewport[1]), check=False)
             return [int(viewport[0]), int(viewport[1])]
@@ -1153,6 +1171,21 @@ def configured_persistent_profile(ab_args=None):
         return None
     prof = raw.get("profile")
     return Path(prof).expanduser() if _is_path_profile(prof) else None
+
+
+def configured_headed(ab_args=None):
+    """True when the browser runs headed (a real window), so natural window geometry should be used."""
+    env = os.environ.get("AGENT_BROWSER_HEADED")
+    if env is not None:
+        return env.lower() not in ("", "0", "false")
+    if "--headed" in (ab_args or []):
+        return True
+    cfg_override = _arg_flag_value(ab_args, "--config") or os.environ.get("AGENT_BROWSER_CONFIG")
+    cfg_path = Path(cfg_override).expanduser() if cfg_override else (Path.home() / ".agent-browser" / "config.json")
+    try:
+        return bool(json.loads(cfg_path.read_text()).get("headed"))
+    except Exception:
+        return False
 
 
 def pid_alive(pid):
@@ -1908,6 +1941,14 @@ def cmd_download(args, browser):
     fail("download_failed", detail=browser.last_error or "file not written")
 
 
+def cmd_viewport(args, browser):
+    browser.preflight()
+    geometry = browser.reset_viewport()
+    if geometry is None:
+        fail("viewport_reset_failed")
+    emit({"status": "viewport_reset", **geometry})
+
+
 def cmd_recover(args, browser):
     """Detect a hung active tab and recover the session without closing the browser."""
     browser.preflight()
@@ -2346,6 +2387,10 @@ def main():
     dl.add_argument("path", help="Destination file path")
     dl.add_argument("--timeout", type=int, default=60)
 
+    vp = sub.add_parser("viewport", help="Reset to the browser's natural window geometry (clears any forced viewport)")
+    vp.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
+    vp.add_argument("--reset", action="store_true", required=True)
+
     rc = sub.add_parser("recover", help="Recover a hung or unresponsive active tab without closing the browser session")
     rc.add_argument("--session", default=DEFAULT_SESSION, help=f"Session name (default: {DEFAULT_SESSION})")
 
@@ -2421,6 +2466,9 @@ def main():
         return
     if args.command == "recover":
         cmd_recover(args, browser)
+        return
+    if args.command == "viewport":
+        cmd_viewport(args, browser)
         return
     if args.command == "click":
         cmd_click(args, browser)

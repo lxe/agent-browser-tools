@@ -174,7 +174,7 @@ agent-browser-display view        # VNC on 127.0.0.1:5901 to watch or take over 
 agent-browser-display disable     # restore your previous config
 ```
 
-It starts on demand when the browser launches and exits after 5 idle minutes. If it cannot start, the browser does **not** fall back to your desktop. `enable` only changes `executablePath` and `headed` (a backup is kept as `config.json.pre-isolated`). Requires `sway` (and optionally `wayvnc`, `grim`).
+The private compositor also holds a virtual mouse (built by `install.sh` when `gcc`, `wayland-scanner` and `wlr-protocols` are present), so pages see a fine pointer with hover, and headed browsers keep their natural window size (no viewport emulation). It starts on demand when the browser launches and exits after 5 idle minutes. If it cannot start, the browser does **not** fall back to your desktop. `enable` only changes `executablePath` and `headed` (a backup is kept as `config.json.pre-isolated`). Requires `sway` (and optionally `wayvnc`, `grim`).
 
 ## Security & boundaries
 

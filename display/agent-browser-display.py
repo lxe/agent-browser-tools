@@ -53,8 +53,12 @@ def load_cfg():
         cfg = json.loads(config_path().read_text())
     except Exception:
         cfg = {}
-    cfg.setdefault("width", 1440)
-    cfg.setdefault("height", 900)
+    # A common desktop size, with a floating, non-maximized window: Chromium on Wayland reports shadow insets
+    # in window.outerWidth/Height, so a window that fills the whole screen would look taller than the screen.
+    cfg.setdefault("width", 1920)
+    cfg.setdefault("height", 1080)
+    cfg.setdefault("window_width", 1600)
+    cfg.setdefault("window_height", 900)
     cfg.setdefault("idle_exit_seconds", 300)
     return cfg
 
@@ -128,6 +132,24 @@ def windows(state):
     return out
 
 
+def pointer_bin():
+    override = os.environ.get("AGENT_BROWSER_DISPLAY_POINTER")
+    if override:
+        return override if os.access(override, os.X_OK) else None
+    default = Path.home() / ".local" / "share" / "agent-browser-display" / "virtual-pointer"
+    return str(default) if os.access(default, os.X_OK) else None
+
+
+def start_pointer(state, log):
+    """Keep a virtual mouse on the private seat so the browser reports pointer: fine / hover: hover."""
+    binary = pointer_bin()
+    if not binary:
+        return None
+    return subprocess.Popen([binary, str(state["width"]), str(state["height"])],
+                            env=clean_env({"WAYLAND_DISPLAY": state["wayland_display"]}),
+                            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
 def serve():
     cfg = load_cfg()
     sd = state_dir()
@@ -141,7 +163,8 @@ def serve():
     conf = sd / "sway.conf"
     conf.write_text(
         f"output HEADLESS-1 resolution {int(cfg['width'])}x{int(cfg['height'])} position 0 0\n"
-        "focus_follows_mouse no\ndefault_border none\n")
+        "focus_follows_mouse no\ndefault_border none\n"
+        f"for_window [app_id=\".*\"] floating enable, resize set {int(cfg['window_width'])} {int(cfg['window_height'])}, move position center\n")
     before = sockets()
     extra = {"WLR_BACKENDS": "headless", "WLR_LIBINPUT_NO_DEVICES": "1"}
     nodes = sorted(Path("/dev/dri").glob("renderD*")) if Path("/dev/dri").is_dir() else []
@@ -176,9 +199,12 @@ def serve():
     tmp.chmod(0o600)
     os.replace(tmp, sd / "state.json")
     idle_since = time.monotonic()
+    pointer = start_pointer(state, log)
     try:
         while proc.poll() is None:
             time.sleep(3)
+            if pointer is not None and pointer.poll() is not None:
+                pointer = start_pointer(state, log)
             wins = windows(state)
             vnc = vnc_pid()
             if wins or vnc or wins is None:
@@ -186,6 +212,8 @@ def serve():
             elif time.monotonic() - idle_since > float(cfg["idle_exit_seconds"]):
                 proc.terminate()
     finally:
+        if pointer is not None:
+            pointer.terminate()
         proc.terminate()
         try:
             proc.wait(5)
@@ -244,6 +272,11 @@ def cmd_status(_):
     if ok:
         out.update({k: state[k] for k in ("pid", "wayland_display", "width", "height")})
         out["windows"] = windows(state)
+        try:
+            inputs = json.loads(swaymsg(state, "-t", "get_inputs") or "[]")
+        except Exception:
+            inputs = []
+        out["pointer"] = any(i.get("type") == "pointer" for i in inputs)
         out["vnc"] = vnc_info()
     cfg = load_cfg()
     out["browser"] = cfg.get("browser")

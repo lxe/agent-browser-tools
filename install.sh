@@ -82,6 +82,10 @@ systemctl --user restart agent-browser-credentials.service
 # and shuts itself down cleanly after 30s idle (never stays running at boot).
 systemctl --user disable --now agent-browser-handoff.service 2>/dev/null || true
 
+# Optional: tiny virtual-mouse helper for the isolated display (skipped quietly if build tools are missing).
+mkdir -p "$HOME/.local/share/agent-browser-display"
+bash "$repo/display/build-virtual-pointer.sh" "$HOME/.local/share/agent-browser-display/virtual-pointer" 2>/dev/null \
+  || echo "note: virtual-pointer helper not built (needs gcc, wayland-scanner, wlr-protocols); the isolated display will have no mouse"
 # Optional isolated off-screen display for headed browsers (opt in with: agent-browser-display enable).
 # Nothing is started or reconfigured here.
 "$ab_bin" --version

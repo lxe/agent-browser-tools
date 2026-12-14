@@ -261,6 +261,17 @@ class Cdp:
                 pass
 
 
+async def cdp_clear_emulation(cdp_url, target_id):
+    """Remove any forced viewport/touch emulation so the page sees the real window geometry."""
+    async with Cdp(cdp_url, target_id) as cdp:
+        await cdp.call("Emulation.clearDeviceMetricsOverride")
+        try:
+            await cdp.call("Emulation.setTouchEmulationEnabled", {"enabled": False})
+        except Exception:
+            pass
+        return await cdp.evaluate("JSON.stringify({inner:[innerWidth,innerHeight],outer:[outerWidth,outerHeight],screen:[screen.width,screen.height]})")
+
+
 async def cdp_fill(cdp_url, target_id, focus_fn, pinned_origin, items, allow_http_loopback=False):
     """Focus each target via stock `agent-browser focus`, then insert text over CDP.
 

@@ -61,6 +61,11 @@ def main():
             raise AssertionError(f"display {args}: {proc.stdout}{proc.stderr}")
         return proc
 
+    pointer_bin = tmp / "virtual-pointer"
+    built = subprocess.run([str(ROOT / "display" / "build-virtual-pointer.sh"), str(pointer_bin)],
+                           capture_output=True, text=True).returncode == 0
+    if built:
+        env["AGENT_BROWSER_DISPLAY_POINTER"] = str(pointer_bin)
     sock_cfg = tmp / "ab.json"
     sock_cfg.write_text(json.dumps({"headed": True, "executablePath": WRAPPER, "profile": str(tmp / "profile"),
                                     "args": "--window-size=1280,800"}))
@@ -80,7 +85,7 @@ def main():
         assert status["running"] and status["wayland_display"] != os.environ.get("WAYLAND_DISPLAY"), status
         assert any(w["app_id"] and "chrome" in w["app_id"].lower() for w in status["windows"]), status
         win = status["windows"][0]["rect"]
-        assert win["width"] == 1440 and win["height"] == 900, win
+        assert win["width"] >= 1200 and win["width"] < status["width"] and win["height"] < status["height"], (win, status)
         passed.append("headed-window:isolated-only")
 
         # 3. Hardware GL renderer (not software) as a page sees it.
@@ -91,6 +96,19 @@ def main():
         result = (json.loads(ev.stdout).get("data") or {}).get("result", "")
         assert "Headless" not in result and "SwiftShader" not in result, result
         passed.append("gl:" + result.split(" | ")[0][:60])
+
+        # 3b. Natural input and geometry: a mouse exists and the window is not emulated.
+        probe = subprocess.run([*ab, "eval",
+                                "JSON.stringify({fine:matchMedia('(pointer:fine)').matches,hover:matchMedia('(hover:hover)').matches,"
+                                "inner:[innerWidth,innerHeight],outer:[outerWidth,outerHeight],screen:[screen.width,screen.height]})"],
+                               capture_output=True, text=True, timeout=60, env=env)
+        geo = json.loads((json.loads(probe.stdout).get("data") or {}).get("result", "{}"))
+        if built:
+            assert status.get("pointer") is True, status
+            assert geo["fine"] and geo["hover"], geo
+        assert geo["outer"][0] <= geo["screen"][0] and geo["outer"][1] <= geo["screen"][1], geo
+        assert geo["inner"][0] <= geo["outer"][0] and geo["inner"][1] <= geo["outer"][1], geo
+        passed.append("natural:pointer+geometry" if built else "natural:geometry (pointer helper not built)")
 
         # 4. Screenshot of the isolated screen works.
         shot = json.loads(display("shot", str(tmp / "shot.png")).stdout)
