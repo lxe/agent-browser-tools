@@ -1,0 +1,3 @@
+#!/bin/sh
+# agent-browser executablePath wrapper: runs the real browser inside the isolated off-screen display.
+exec "${AGENT_BROWSER_DISPLAY_BIN:-$HOME/.local/bin/agent-browser-display}" chrome -- "$@"

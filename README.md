@@ -119,6 +119,20 @@ agent-browser-credentials --manage
 agent-browser-handoff sync-profile --dry-run
 ```
 
+## Headed browsers off-screen (optional)
+
+Some sites flag headless browsers even when a human solves the CAPTCHA. `agent-browser-display` lets you run a normal **headed** browser on your real GPU without it ever appearing on your desktop. It starts a private headless `sway` on its own Wayland socket with no input devices, so the window cannot show up on your screen, take focus, or receive your keyboard and mouse. Your desktop compositor is never touched (no `hyprctl`, no outputs, no window rules).
+
+```bash
+agent-browser-display enable      # set agent-browser's executablePath to the isolated wrapper and headed:true
+agent-browser-display status      # compositor + windows
+agent-browser-display shot out.png   # screenshot of the isolated screen
+agent-browser-display view        # VNC on 127.0.0.1:5901 to watch or take over (loopback only, no auth)
+agent-browser-display disable     # restore your previous config
+```
+
+It starts on demand when the browser launches and exits after 5 idle minutes. If it cannot start, the browser does **not** fall back to your desktop. `enable` only changes `executablePath` and `headed` (a backup is kept as `config.json.pre-isolated`). Requires `sway` (and optionally `wayvnc`, `grim`).
+
 ## Security & boundaries
 
 - **Zero password exposure:** Passwords never appear in stdout, stderr, CLI argv, logs, recordings, or model context. Streaming and recording are disabled during credential entry. Short-lived one-time codes (OTPs) can be retrieved by the model using any available tool/service and inserted cleanly over stdin (`fill --stdin`).
@@ -134,6 +148,7 @@ python3 -m unittest discover -s credential-manager -v
 python3 -m unittest discover -s handoff -v
 python3 tests/handoff-live.py
 python3 tests/handoff-keyboard.py
+python3 tests/display-isolation.py
 python3 tests/credential-ui.py
 python3 tests/handoff-fuzz.py --seed 20261202 --iterations 2
 ```

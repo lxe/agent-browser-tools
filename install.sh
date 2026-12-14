@@ -37,6 +37,8 @@ install -m 600 \
   "$repo/handoff/page.html" \
   "$HOME/.local/share/agent-browser-handoff/"
 install -m 755 "$repo/handoff/handoff-cli.py" "$HOME/.local/bin/agent-browser-handoff"
+install -m 755 "$repo/display/agent-browser-display.py" "$HOME/.local/bin/agent-browser-display"
+install -m 755 "$repo/display/agent-browser-chrome" "$HOME/.local/bin/agent-browser-chrome"
 
 python3 - "$repo" "$ab_bin" <<'PY'
 import json
@@ -80,6 +82,8 @@ systemctl --user restart agent-browser-credentials.service
 # and shuts itself down cleanly after 30s idle (never stays running at boot).
 systemctl --user disable --now agent-browser-handoff.service 2>/dev/null || true
 
+# Optional isolated off-screen display for headed browsers (opt in with: agent-browser-display enable).
+# Nothing is started or reconfigured here.
 "$ab_bin" --version
 echo "Installed standalone wrapper from $repo (using $ab_bin)"
 echo "To expose the handoff relay on your tailnet (tailnet-only, never Funnel):"
