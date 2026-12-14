@@ -48,11 +48,17 @@ def config_path():
     return Path(base) / "agent-browser-handoff" / "display.json"
 
 
-def load_cfg():
+def load_raw():
+    """The user's saved settings only (no defaults), so new defaults are never frozen into the file."""
     try:
-        cfg = json.loads(config_path().read_text())
+        data = json.loads(config_path().read_text())
+        return data if isinstance(data, dict) else {}
     except Exception:
-        cfg = {}
+        return {}
+
+
+def load_cfg():
+    cfg = load_raw()
     # A common desktop size, with a floating, non-maximized window: Chromium on Wayland reports shadow insets
     # in window.outerWidth/Height, so a window that fills the whole screen would look taller than the screen.
     cfg.setdefault("width", 1920)
@@ -377,7 +383,7 @@ def cmd_enable(args):
         ab = json.loads(cfg_file.read_text())
     except Exception:
         ab = {}
-    cfg = load_cfg()
+    cfg = load_raw()
     wrapper = str(wrapper_path())
     current = ab.get("executablePath")
     if current != wrapper:
@@ -407,7 +413,7 @@ def cmd_enable(args):
 
 def cmd_disable(args):
     cfg_file = ab_config_path(args)
-    cfg = load_cfg()
+    cfg = load_raw()
     prev = cfg.get("previous") or {}
     try:
         ab = json.loads(cfg_file.read_text())

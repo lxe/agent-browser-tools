@@ -123,6 +123,8 @@ def main():
         after = json.loads(cfg.read_text())
         assert en["status"] == "enabled" and after["args"] == "--keep-me" and after["session"] == "main" and after["headed"] is True, after
         assert after["executablePath"] == str(home_bin / "agent-browser-chrome"), after
+        saved = json.loads((tmp / "cfg" / "agent-browser-handoff" / "display.json").read_text())
+        assert "width" not in saved and "height" not in saved, saved  # defaults must not be frozen into the file
         display("disable", "--config", str(cfg))
         restored = json.loads(cfg.read_text())
         assert restored == {"headed": False, "executablePath": CHROME, "args": "--keep-me", "session": "main"}, restored
